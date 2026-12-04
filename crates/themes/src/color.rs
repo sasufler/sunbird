@@ -313,8 +313,8 @@ struct CalcParser<'a> {
    depth: usize,
 }
 
-impl<'a> CalcParser<'a> {
-   fn skip_ws(&mut self) {
+impl CalcParser<'_> {
+   const fn skip_ws(&mut self) {
       while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
          self.pos += 1;
       }
@@ -324,7 +324,9 @@ impl<'a> CalcParser<'a> {
       let mut left = self.parse_term()?;
       loop {
          self.skip_ws();
-         let op = *self.src.get(self.pos)?;
+         let Some(&op) = self.src.get(self.pos) else {
+            break;
+         };
          if op != b'+' && op != b'-' {
             break;
          }
@@ -352,7 +354,9 @@ impl<'a> CalcParser<'a> {
       let mut left = self.parse_factor()?;
       loop {
          self.skip_ws();
-         let op = *self.src.get(self.pos)?;
+         let Some(&op) = self.src.get(self.pos) else {
+            break;
+         };
          if op != b'*' && op != b'/' {
             break;
          }
@@ -518,7 +522,6 @@ fn angle_turns(hue: f32, unit: &str) -> Option<f32> {
 }
 
 #[expect(
-   clippy::many_single_char_names,
    clippy::suboptimal_flops,
    reason = "standard OKLab to linear sRGB matrix"
 )]

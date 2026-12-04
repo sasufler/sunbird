@@ -114,66 +114,10 @@ fn expand_surfaces(
       "--bg-4",
    ]);
 
+   let chat_input = pick(vars, &["--channeltextarea-background"]);
    if let Some(base) = primary.or(secondary).or(tertiary).or(elevated) {
-      let step = match mode {
-         ThemeMode::Dark => 1.0_f32,
-         ThemeMode::Light => -1.0_f32,
-      };
-      let primary = primary.unwrap_or(base);
-      let secondary = secondary.unwrap_or_else(|| primary.shift_lightness(-0.03));
-      let tertiary = tertiary.unwrap_or_else(|| secondary.shift_lightness(-0.03));
-      let elevated = elevated.unwrap_or_else(|| primary.shift_lightness(0.05 * step));
-      let highest = elevated.shift_lightness(0.04 * step);
-      let hover = primary.shift_lightness(0.04 * step);
-      let active = primary.shift_lightness(0.07 * step);
-      let subtle = primary.mix(elevated, 0.55);
-
-      for (name, color) in [
-         ("background-base-lowest", tertiary),
-         ("bg-base-tertiary", tertiary),
-         ("background-tertiary", tertiary),
-         ("background-base-lower", secondary),
-         ("bg-base-secondary", secondary),
-         ("background-secondary", secondary),
-         ("background-secondary-alt", tertiary.mix(secondary, 0.5)),
-         ("background-base-low", primary),
-         ("bg-base-primary", primary),
-         ("background-primary", primary),
-         ("chat-background-default", primary),
-         ("home-background", primary),
-         ("background-surface-high", elevated),
-         ("background-surface-higher", highest),
-         (
-            "background-surface-highest",
-            highest.shift_lightness(0.03 * step),
-         ),
-         ("background-floating", elevated),
-         ("bg-surface-overlay", elevated),
-         ("bg-surface-raised", elevated),
-         ("card-background-default", secondary),
-         ("card-primary-bg", secondary),
-         ("card-secondary-bg", tertiary),
-         ("modal-background", primary),
-         ("modal-footer-background", secondary),
-         ("input-background-default", tertiary.mix(secondary, 0.5)),
-         ("background-mod-subtle", subtle.with_alpha(128)),
-         ("background-mod-normal", hover.with_alpha(170)),
-         ("background-mod-strong", active.with_alpha(200)),
-         ("background-modifier-hover", hover.with_alpha(128)),
-         ("background-modifier-active", active.with_alpha(165)),
-         ("background-modifier-selected", active.with_alpha(180)),
-         ("scrollbar-auto-thumb", elevated),
-         ("scrollbar-thin-thumb", elevated),
-         ("scrollbar-auto-track", tertiary),
-      ] {
-         tokens.insert(name.to_owned(), color);
-      }
-
-      let chat_input =
-         pick(vars, &["--channeltextarea-background"]).unwrap_or_else(|| primary.mix(elevated, 0.65));
-      tokens.insert("chat-input-container-background".to_owned(), chat_input);
-      tokens.insert("channeltextarea-background".to_owned(), chat_input);
-   } else if let Some(chat_input) = pick(vars, &["--channeltextarea-background"]) {
+      expand_surface_hierarchy(base, primary, secondary, tertiary, elevated, chat_input, mode, tokens);
+   } else if let Some(chat_input) = chat_input {
       tokens.insert("chat-input-container-background".to_owned(), chat_input);
       tokens.insert("channeltextarea-background".to_owned(), chat_input);
    }
@@ -188,6 +132,79 @@ fn expand_surfaces(
          tokens.insert(dst.to_owned(), c);
       }
    }
+}
+
+#[expect(
+   clippy::too_many_arguments,
+   reason = "surface scale helper shares caller's resolved base layers"
+)]
+fn expand_surface_hierarchy(
+   base: Color,
+   primary: Option<Color>,
+   secondary: Option<Color>,
+   tertiary: Option<Color>,
+   elevated: Option<Color>,
+   chat_input: Option<Color>,
+   mode: ThemeMode,
+   tokens: &mut BTreeMap<String, Color>,
+) {
+   let step = match mode {
+      ThemeMode::Dark => 1.0_f32,
+      ThemeMode::Light => -1.0_f32,
+   };
+   let primary = primary.unwrap_or(base);
+   let secondary = secondary.unwrap_or_else(|| primary.shift_lightness(-0.03));
+   let tertiary = tertiary.unwrap_or_else(|| secondary.shift_lightness(-0.03));
+   let elevated = elevated.unwrap_or_else(|| primary.shift_lightness(0.05 * step));
+   let highest = elevated.shift_lightness(0.04 * step);
+   let hover = primary.shift_lightness(0.04 * step);
+   let active = primary.shift_lightness(0.07 * step);
+   let subtle = primary.mix(elevated, 0.55);
+
+   for (name, color) in [
+      ("background-base-lowest", tertiary),
+      ("bg-base-tertiary", tertiary),
+      ("background-tertiary", tertiary),
+      ("background-base-lower", secondary),
+      ("bg-base-secondary", secondary),
+      ("background-secondary", secondary),
+      ("background-secondary-alt", tertiary.mix(secondary, 0.5)),
+      ("background-base-low", primary),
+      ("bg-base-primary", primary),
+      ("background-primary", primary),
+      ("chat-background-default", primary),
+      ("home-background", primary),
+      ("background-surface-high", elevated),
+      ("background-surface-higher", highest),
+      (
+         "background-surface-highest",
+         highest.shift_lightness(0.03 * step),
+      ),
+      ("background-floating", elevated),
+      ("bg-surface-overlay", elevated),
+      ("bg-surface-raised", elevated),
+      ("card-background-default", secondary),
+      ("card-primary-bg", secondary),
+      ("card-secondary-bg", tertiary),
+      ("modal-background", primary),
+      ("modal-footer-background", secondary),
+      ("input-background-default", tertiary.mix(secondary, 0.5)),
+      ("background-mod-subtle", subtle.with_alpha(128)),
+      ("background-mod-normal", hover.with_alpha(170)),
+      ("background-mod-strong", active.with_alpha(200)),
+      ("background-modifier-hover", hover.with_alpha(128)),
+      ("background-modifier-active", active.with_alpha(165)),
+      ("background-modifier-selected", active.with_alpha(180)),
+      ("scrollbar-auto-thumb", elevated),
+      ("scrollbar-thin-thumb", elevated),
+      ("scrollbar-auto-track", tertiary),
+   ] {
+      tokens.insert(name.to_owned(), color);
+   }
+
+   let chat_input = chat_input.unwrap_or_else(|| primary.mix(elevated, 0.65));
+   tokens.insert("chat-input-container-background".to_owned(), chat_input);
+   tokens.insert("channeltextarea-background".to_owned(), chat_input);
 }
 
 fn expand_accent(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
@@ -328,6 +345,14 @@ fn expand_text_and_borders(
       }
    }
 
+   expand_borders(vars, mode, tokens);
+}
+
+fn expand_borders(
+   vars: &BTreeMap<String, String>,
+   mode: ThemeMode,
+   tokens: &mut BTreeMap<String, Color>,
+) {
    if let Some(border) = pick(vars, &[
       "--ui-border-color",
       "--background-modifier-accent",

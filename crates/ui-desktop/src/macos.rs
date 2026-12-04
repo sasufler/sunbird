@@ -334,16 +334,16 @@ unsafe fn run_open_panel(title: &str, exts: &[&str]) -> Option<PathBuf> {
       if panel.is_null() {
          return None;
       }
-      send_id(panel, sel(c"setTitle:"), ns_string(title));
+      send_id_unit(panel, sel(c"setTitle:"), ns_string(title));
       send_bool(panel, sel(c"setCanChooseFiles:"), true);
       send_bool(panel, sel(c"setCanChooseDirectories:"), false);
       send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
       let types = send(class(c"NSMutableArray"), sel(c"array"));
       if !types.is_null() {
          for ext in exts {
-            send_id(types, sel(c"addObject:"), ns_string(ext));
+            send_id_unit(types, sel(c"addObject:"), ns_string(ext));
          }
-         send_id(panel, sel(c"setAllowedFileTypes:"), types);
+         send_id_unit(panel, sel(c"setAllowedFileTypes:"), types);
       }
       let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
       if !app.is_null() {

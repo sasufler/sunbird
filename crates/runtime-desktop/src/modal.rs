@@ -1853,7 +1853,7 @@ pub fn open_theme_editor(file: String, initial_css: String) {
    open_editor(EditorTarget::ThemeFile(file), initial_css, page_shown());
 }
 
-/// Opens the native GPUI multiline editor modal for Custom CSS (QuickCSS).
+/// Opens the native GPUI multiline editor modal for Custom CSS (`QuickCSS`).
 pub fn open_quick_css_editor(initial_css: String) {
    open_editor(EditorTarget::QuickCss, initial_css, None);
 }
@@ -1885,7 +1885,7 @@ pub fn open_install_url() {
    }));
 }
 
-/// Opens a native GPUI single-line URL installer modal for BetterDiscord themes.
+/// Opens a native GPUI single-line URL installer modal for `BetterDiscord` themes.
 pub fn open_install_theme_url() {
    resolve_pending_choice();
    set_active(ActiveModal::InstallUrl(InstallUrlModal {
@@ -3890,7 +3890,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                "sunbird-edit-save",
                save_label,
                BtnVariant::Primary,
-               ModalAction::SaveCode(ed.target.clone()),
+               ModalAction::SaveCode(ed.target),
             ),
          ];
          (

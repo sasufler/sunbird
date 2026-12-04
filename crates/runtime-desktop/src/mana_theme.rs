@@ -1209,7 +1209,7 @@ pub fn install_theme_bytes(
    Ok(dest_file)
 }
 
-/// Normalizes a BetterDiscord theme URL (converting GitHub `/blob/` or `/raw/`
+/// Normalizes a `BetterDiscord` theme URL (converting GitHub `/blob/` or `/raw/`
 /// page URLs into `raw.githubusercontent.com` URLs).
 #[must_use]
 pub fn normalize_theme_url(raw_url: &str) -> Option<String> {
@@ -2271,7 +2271,7 @@ mod tests {
       assert_eq!(radius_scale(), Some(1.6));
 
       disable_all(&themes_dir).expect("disable all");
-      assert!(enabled_files().is_empty());
+      assert_eq!(enabled_files(), Vec::<String>::new());
       assert_eq!(radius_scale(), None);
 
       assert_eq!(

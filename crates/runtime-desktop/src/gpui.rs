@@ -644,15 +644,6 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter_open = !ui.filter_open;
          },
-         Action::SetThemeFilter(filter) => {
-            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            ui.theme_filter = filter;
-            ui.theme_filter_open = false;
-         },
-         Action::ToggleThemeFilterMenu => {
-            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            ui.theme_filter_open = !ui.theme_filter_open;
-         },
          Action::SetCatalogFilter(group) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter = group;
@@ -737,6 +728,15 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
 
 fn run_theme_action(action: Action, window: *mut c_void, app: *mut c_void) {
    match action {
+      Action::SetThemeFilter(filter) => {
+         let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         ui.theme_filter = filter;
+         ui.theme_filter_open = false;
+      },
+      Action::ToggleThemeFilterMenu => {
+         let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         ui.theme_filter_open = !ui.theme_filter_open;
+      },
       Action::OpenTheme(file) => open_theme_page(&file, window, app),
       Action::EditTheme(file) => {
          match crate::mana_theme::read_theme_source(&crate::looks::themes_dir(), &file) {
@@ -773,26 +773,7 @@ fn run_theme_action(action: Action, window: *mut c_void, app: *mut c_void) {
          crate::modal::open_install_theme_url();
       },
       Action::InstallThemeFromFile => {
-         std::thread::spawn(|| {
-            let Some((file_name, bytes)) = phoenix_ui_desktop::pick_theme_file() else {
-               return;
-            };
-            match crate::mana_theme::install_theme_bytes(
-               &crate::looks::themes_dir(),
-               &file_name,
-               &bytes,
-            ) {
-               Ok(installed) => {
-                  log::info!("sunbird themes: installed {installed} from {file_name}");
-                  phoenix_ui_desktop::toast(&format!("Installed & enabled {installed}"));
-                  crate::modal::force_redraw();
-               },
-               Err(err) => {
-                  log::warn!("sunbird themes: install file {file_name}: {err}");
-                  phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
-               },
-            }
-         });
+         std::thread::spawn(install_theme_from_file);
       },
       Action::ReloadThemes => {
          std::thread::spawn(|| {
@@ -827,6 +808,23 @@ fn run_theme_action(action: Action, window: *mut c_void, app: *mut c_void) {
          });
       },
       _ => {},
+   }
+}
+
+fn install_theme_from_file() {
+   let Some((file_name, bytes)) = phoenix_ui_desktop::pick_theme_file() else {
+      return;
+   };
+   match crate::mana_theme::install_theme_bytes(&crate::looks::themes_dir(), &file_name, &bytes) {
+      Ok(installed) => {
+         log::info!("sunbird themes: installed {installed} from {file_name}");
+         phoenix_ui_desktop::toast(&format!("Installed & enabled {installed}"));
+         crate::modal::force_redraw();
+      },
+      Err(err) => {
+         log::warn!("sunbird themes: install file {file_name}: {err}");
+         phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+      },
    }
 }
 
@@ -3382,14 +3380,13 @@ fn theme_footer_actions(
       }));
    }
 
+   let owned = entry.file.clone();
    if enabled {
-      let owned = entry.file.clone();
       actions.push(page_button("Reload", false, move || {
          let _ = crate::mana_theme::reload_active();
          refresh_theme_page(&owned);
       }));
    } else {
-      let owned = entry.file.clone();
       actions.push(ModalButton {
          label:    "Delete".to_owned(),
          danger:   true,

@@ -99,15 +99,12 @@ impl ThemeConfig {
    /// Replaces the stack with a single active theme (or clears all enabled
    /// themes when `None`), preserving `quick_css`.
    pub fn set_single_active(&mut self, file: Option<String>) {
-      match file {
-         Some(file) => {
-            self.enabled = vec![file.clone()];
-            self.active = Some(file);
-         },
-         None => {
-            self.enabled.clear();
-            self.active = None;
-         },
+      if let Some(file) = file {
+         self.enabled = vec![file.clone()];
+         self.active = Some(file);
+      } else {
+         self.enabled.clear();
+         self.active = None;
       }
    }
 }
@@ -143,6 +140,27 @@ pub fn valid_theme_file(file: &str) -> bool {
    strip_theme_ext(file).is_some_and(|stem| !stem.is_empty())
 }
 
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+   s.len() >= suffix.len()
+      && s
+         .get(s.len() - suffix.len()..)
+         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+fn split_theme_ext(leaf: &str) -> (&str, &str) {
+   for (raw_ext, target_ext) in [
+      (".theme.json", ".theme.json"),
+      (".theme.css", ".theme.css"),
+      (".json", ".theme.json"),
+      (".css", ".theme.css"),
+   ] {
+      if ends_with_ci(leaf, raw_ext) {
+         return (&leaf[..leaf.len() - raw_ext.len()], target_ext);
+      }
+   }
+   (leaf, ".theme.css")
+}
+
 /// Sanitizes a raw filename, URL leaf, or theme title into a safe
 /// single-segment `.theme.css` or `.theme.json` filename.
 #[must_use]
@@ -158,18 +176,7 @@ pub fn sanitize_theme_filename(raw: &str) -> Option<String> {
    if leaf.is_empty() {
       return None;
    }
-   let lower = leaf.to_ascii_lowercase();
-   let (stem, ext) = if lower.ends_with(".theme.json") {
-      (&leaf[..leaf.len() - ".theme.json".len()], ".theme.json")
-   } else if lower.ends_with(".theme.css") {
-      (&leaf[..leaf.len() - ".theme.css".len()], ".theme.css")
-   } else if lower.ends_with(".json") {
-      (&leaf[..leaf.len() - ".json".len()], ".theme.json")
-   } else if lower.ends_with(".css") {
-      (&leaf[..leaf.len() - ".css".len()], ".theme.css")
-   } else {
-      (leaf, ".theme.css")
-   };
+   let (stem, ext) = split_theme_ext(leaf);
    let mut clean_stem = String::with_capacity(stem.len());
    let mut prev_dash = false;
    for ch in stem.chars() {
@@ -348,9 +355,10 @@ pub fn save_config(path: &Path, config: &ThemeConfig) -> io::Result<()> {
    Ok(())
 }
 
-/// Loads and merges every enabled theme from `themes_dir` in stack order and
-/// layers `config.quick_css` on top, resolving `@import` rules via `fetch`.
-/// Returns `None` when nothing produces active overrides or `@import` targets.
+/// Loads and merges every enabled theme in stack order and layers `quick_css`.
+///
+/// Resolves `@import` rules via `fetch` and returns `None` when nothing
+/// produces active overrides or `@import` targets.
 pub fn load_active_stack_with_imports<F>(
    themes_dir: &Path,
    config: &ThemeConfig,

@@ -378,12 +378,15 @@ fn extract_import_url(stmt: &str) -> Option<String> {
       let (inner, _) = split_balanced_paren(after_url)?;
       let inner = inner.trim();
       strip_matching_quotes(inner)
-   } else if let Some(quote) = rest.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') {
+   } else {
+      let quote = rest
+         .as_bytes()
+         .first()
+         .copied()
+         .filter(|&b| b == b'"' || b == b'\'')?;
       let after = &rest[1..];
       let end = after.find(char::from(quote))?;
       &after[..end]
-   } else {
-      return None;
    };
    let clean = url.trim();
    (!clean.is_empty()).then(|| clean.to_owned())
@@ -398,6 +401,74 @@ fn strip_matching_quotes(s: &str) -> &str {
    }
 }
 
+fn scan_selector_end(
+   clean: &str,
+   bytes: &[u8],
+   mut pos: usize,
+   collect_imports: bool,
+   parsed: &mut ParsedCss,
+) -> Option<(usize, usize)> {
+   let mut sel_start = pos;
+   let mut paren = 0usize;
+   let mut quote: Option<u8> = None;
+   while pos < bytes.len() {
+      let b = bytes[pos];
+      if let Some(q) = quote {
+         if b == b'\\' && pos + 1 < bytes.len() {
+            pos += 2;
+            continue;
+         }
+         if b == q {
+            quote = None;
+         }
+      } else {
+         match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            // Skip top-level semicolon-terminated statements (`@import`,
+            // `@charset`, etc.) so they never swallow the next selector.
+            b';' if paren == 0 => {
+               if collect_imports && let Some(url) = extract_import_url(&clean[sel_start..pos]) {
+                  parsed.imports.push(url);
+               }
+               sel_start = pos + 1;
+            },
+            b'{' => return Some((sel_start, pos)),
+            _ => {},
+         }
+      }
+      pos += 1;
+   }
+   None
+}
+
+const fn scan_block_body_end(bytes: &[u8], mut pos: usize) -> usize {
+   let mut brace_depth = 1usize;
+   let mut quote: Option<u8> = None;
+   while pos < bytes.len() && brace_depth > 0 {
+      let b = bytes[pos];
+      if let Some(q) = quote {
+         if b == b'\\' && pos + 1 < bytes.len() {
+            pos += 2;
+            continue;
+         }
+         if b == q {
+            quote = None;
+         }
+      } else {
+         match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth -= 1,
+            _ => {},
+         }
+      }
+      pos += 1;
+   }
+   pos
+}
+
 fn parse_blocks(
    clean: &str,
    depth: usize,
@@ -410,76 +481,17 @@ fn parse_blocks(
    let bytes = clean.as_bytes();
    let mut pos = 0;
    let mut found_block = false;
-   while pos < bytes.len() {
-      let mut sel_start = pos;
-      let mut paren = 0usize;
-      let mut quote: Option<u8> = None;
-      while pos < bytes.len() {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'(' => paren += 1,
-               b')' => paren = paren.saturating_sub(1),
-               // Skip top-level semicolon-terminated statements (`@import`,
-               // `@charset`, etc.) so they never swallow the next selector,
-               // while collecting top-level `@import` URLs.
-               b';' if paren == 0 => {
-                  if depth == 0
-                     && let Some(url) = extract_import_url(&clean[sel_start..pos])
-                  {
-                     parsed.imports.push(url);
-                  }
-                  sel_start = pos + 1;
-               },
-               b'{' => break,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      if pos >= bytes.len() {
-         break;
-      }
-      let selector = clean[sel_start..pos].trim();
-      let body_start = pos + 1;
-      pos += 1;
-      let mut brace_depth = 1usize;
-      quote = None;
-      while pos < bytes.len() && brace_depth > 0 {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'{' => brace_depth += 1,
-               b'}' => brace_depth -= 1,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      let body_end = if brace_depth == 0 { pos - 1 } else { pos };
+   while let Some((sel_start, brace_pos)) =
+      scan_selector_end(clean, bytes, pos, depth == 0, parsed)
+   {
+      let selector = clean[sel_start..brace_pos].trim();
+      let body_start = brace_pos + 1;
+      pos = scan_block_body_end(bytes, body_start);
+      let has_close = pos > body_start && bytes[pos - 1] == b'}';
+      let body_end = if has_close { pos - 1 } else { pos };
       let body = &clean[body_start..body_end];
       found_block = true;
 
-      // Honor `@media (prefers-color-scheme: dark|light)` up to `MAX_MEDIA_DEPTH`
-      // without re-stripping comments, and skip other at-rules.
       if selector.starts_with('@') {
          if depth < MAX_MEDIA_DEPTH
             && body.contains('{')

@@ -24,6 +24,13 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
       "supported",
       Function::new(ctx.clone(), gpui_theme::is_supported)?,
    )?;
+   attach_list_and_stack(ctx, &themes)?;
+   attach_css_and_install(ctx, &themes, plugin)?;
+   attach_reload(ctx, &themes, plugin)?;
+   Ok(themes)
+}
+
+fn attach_list_and_stack<'js>(ctx: &Ctx<'js>, themes: &Object<'js>) -> rquickjs::Result<()> {
    themes.set(
       "list",
       Function::new(
@@ -87,6 +94,14 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
             .map_err(|err| Exception::throw_message(&ctx, &err))
       })?,
    )?;
+   Ok(())
+}
+
+fn attach_css_and_install<'js>(
+   ctx: &Ctx<'js>,
+   themes: &Object<'js>,
+   plugin: &str,
+) -> rquickjs::Result<()> {
    let owner = plugin.to_owned();
    themes.set(
       "apply",
@@ -106,7 +121,6 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
       "clear",
       Function::new(ctx.clone(), looks::clear_theme)?,
    )?;
-   attach_reload(ctx, &themes, plugin)?;
    themes.set(
       "quickCss",
       Function::new(ctx.clone(), mana_theme::quick_css)?,
@@ -138,7 +152,7 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
          std::thread::spawn(move || gpui_theme::open_dir(&dir));
       })?,
    )?;
-   Ok(themes)
+   Ok(())
 }
 
 fn attach_reload<'js>(
