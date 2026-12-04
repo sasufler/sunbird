@@ -877,4 +877,91 @@ mod tests {
       assert_eq!(list_themes(&themes_dir).len(), 1);
       let _ = fs::remove_dir_all(&dir);
    }
+
+   #[test]
+   fn parses_midnight_container_queries_canaries_and_gradients() {
+      let mixed = parse_css_color("color-mix(in hsl, #66c2d9, transparent 90%)").expect("mix");
+      assert_eq!(mixed, Color::rgba(0x66, 0xc2, 0xd9, 26));
+
+      let grad = parse_css_color(
+         "linear-gradient(to right, color-mix(in hsl, #66c2d9, transparent 90%) 40%, transparent)",
+      )
+      .expect("gradient");
+      assert_eq!(grad, Color::rgba(0x66, 0xc2, 0xd9, 26));
+
+      let midnight = r"
+         @property --colors { syntax: 'off | on'; inherits: false; initial-value: on; }
+         :root {
+            --bg-1: hsla(220, 15%, 20%, 1);
+            --bg-2: hsla(220, 15%, 16%, 1);
+            --bg-3: hsla(220, 15%, 13%, 1);
+            --bg-4: hsla(220, 15%, 10%, 1);
+            --accent-2: #66c2d9;
+            --mention: linear-gradient(to right, color-mix(in hsl, var(--accent-2), transparent 90%) 40%, transparent);
+            --colors: on;
+         }
+         @container root style(--colors: on) {
+            body,
+            .theme-dark:not(.custom-user-profile-theme),
+            .theme-light:not(.custom-user-profile-theme) {
+               --background-base-low: var(--bg-4);
+               --background-base-lower: var(--bg-4);
+               --background-base-lowest: var(--bg-4);
+               --background-surface-high: var(--bg-3);
+               --background-brand: var(--accent-2);
+               --mention-background: color-mix(in hsl, var(--accent-2), transparent 90%);
+               --message-mentioned-background-default: var(--mention);
+               --input-border-active: var(--accent-2);
+               --chat-background: yellow;
+               --chat-border: lime;
+               --embed-background: magenta;
+               --spoiler-hidden-background: yellow;
+               --switch-background-active: lime;
+               --chip-gray-dark-background: red;
+               --chip-gray-dark-text: yellow;
+               --chip-gray-light-background: lime;
+               --chip-gray-light-text: blue;
+               --chip-gray-medium-background: magenta;
+            }
+         }
+      ";
+      let spec = ThemeSpec::parse_css(midnight);
+      let pal = spec.resolve(ThemeMode::Dark);
+      let bg4 = parse_css_color("hsla(220, 15%, 10%, 1)").expect("bg4");
+      let bg3 = parse_css_color("hsla(220, 15%, 13%, 1)").expect("bg3");
+      assert_eq!(pal.tokens.get("background-base-low"), Some(&bg4));
+      assert_eq!(pal.tokens.get("background-base-lowest"), Some(&bg4));
+      assert_eq!(pal.tokens.get("background-surface-high"), Some(&bg3));
+      assert_eq!(
+         pal.tokens.get("background-brand"),
+         Some(&Color::rgb(0x66, 0xc2, 0xd9))
+      );
+      assert_eq!(
+         pal.tokens.get("mention-background"),
+         Some(&Color::rgba(0x66, 0xc2, 0xd9, 26))
+      );
+      assert_eq!(
+         pal.tokens.get("message-mentioned-background-default"),
+         Some(&Color::rgba(0x66, 0xc2, 0xd9, 26))
+      );
+      assert!(!pal.tokens.contains_key("chat-background"));
+      assert!(!pal.tokens.contains_key("embed-background"));
+      assert!(!pal.tokens.contains_key("switch-background-active"));
+
+      // Turning `--colors` off disables the `@container` block, while standalone
+      // `--bg-4..--bg-1` preserves dark-to-light order and small QuickCSS red still applies.
+      let off_overlay = ThemeSpec::parse_css(":root { --colors: off; --background-brand: red; }");
+      let off_pal = spec.merge(&off_overlay).resolve(ThemeMode::Dark);
+      assert_eq!(off_pal.tokens.get("background-base-low"), Some(&bg4));
+      assert_eq!(off_pal.tokens.get("background-base-lower"), Some(&bg3));
+      assert_eq!(
+         off_pal.tokens.get("background-brand"),
+         Some(&Color::rgb(0xff, 0x00, 0x00))
+      );
+      assert_eq!(
+         off_pal.tokens.get("mention-background"),
+         Some(&Color::rgba(0x66, 0xc2, 0xd9, 52))
+      );
+      assert!(!off_pal.tokens.contains_key("input-border-active"));
+   }
 }

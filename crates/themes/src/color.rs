@@ -610,19 +610,71 @@ fn parse_color_mix(lower: &str) -> Option<Color> {
    if sum <= 0.0 || !sum.is_finite() {
       return None;
    }
-   let t = p2 / sum;
-   let mixed = c1.mix(c2, t);
-   if sum < 100.0 {
-      let scale = clamp01(sum / 100.0);
-      Some(mixed.with_alpha_f32((f32::from(mixed.a) / 255.0) * scale))
-   } else {
-      Some(mixed)
+   let w1 = p1 / sum;
+   let w2 = p2 / sum;
+   let a1 = f32::from(c1.a) / 255.0;
+   let a2 = f32::from(c2.a) / 255.0;
+   let out_a = a1.mul_add(w1, a2 * w2);
+   let alpha_mult = clamp01(sum / 100.0);
+   if out_a <= 1.0e-6 {
+      return Some(Color::TRANSPARENT);
    }
+   let premul = |ch1: u8, ch2: u8| -> u8 {
+      let pm = (f32::from(ch1) / 255.0 * a1).mul_add(w1, f32::from(ch2) / 255.0 * a2 * w2);
+      channel_to_u8(pm / out_a)
+   };
+   Some(Color::rgba(
+      premul(c1.r, c2.r),
+      premul(c1.g, c2.g),
+      premul(c1.b, c2.b),
+      channel_to_u8(out_a * alpha_mult),
+   ))
+}
+
+fn parse_gradient_stop(part: &str) -> Option<Color> {
+   let tokens = split_top_level_args(part);
+   let first = *tokens.first()?;
+   if matches!(
+      first,
+      "to"
+         | "circle"
+         | "ellipse"
+         | "at"
+         | "closest-side"
+         | "closest-corner"
+         | "farthest-side"
+         | "farthest-corner"
+   ) || first.starts_with("in ")
+   {
+      return None;
+   }
+   parse_css_color(first)
+}
+
+fn parse_gradient_color(lower: &str) -> Option<Color> {
+   let inner = lower
+      .strip_prefix("linear-gradient(")
+      .or_else(|| lower.strip_prefix("radial-gradient("))?
+      .strip_suffix(')')?;
+   let mut fallback = None;
+   for part in split_top_level_commas(inner) {
+      let trimmed = part.trim();
+      if trimmed.starts_with("to ") {
+         continue;
+      }
+      if let Some(color) = parse_gradient_stop(trimmed) {
+         if color.a > 0 {
+            return Some(color);
+         }
+         fallback.get_or_insert(color);
+      }
+   }
+   fallback
 }
 
 /// Parses `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb[a]()`, `hsl[a]()`,
-/// `oklab()`, `oklch()`, `color-mix()`, `transparent`, and common CSS named
-/// colors.
+/// `oklab()`, `oklch()`, `color-mix()`, `linear-gradient()`,
+/// `radial-gradient()`, `transparent`, and common CSS named colors.
 #[must_use]
 pub fn parse_css_color(raw: &str) -> Option<Color> {
    let lower = raw.trim().to_ascii_lowercase();
@@ -716,6 +768,9 @@ pub fn parse_css_color(raw: &str) -> Option<Color> {
    }
    if lower.starts_with("color-mix(") {
       return parse_color_mix(&lower);
+   }
+   if lower.starts_with("linear-gradient(") || lower.starts_with("radial-gradient(") {
+      return parse_gradient_color(&lower);
    }
    None
 }

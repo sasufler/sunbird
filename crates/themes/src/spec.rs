@@ -12,6 +12,7 @@ use crate::{
       parse_number,
    },
    css::{
+      ContainerBlock,
       ThemeMeta,
       ThemeMode,
       parse_css,
@@ -29,9 +30,11 @@ const MAX_IMPORTS: usize = 16;
 pub struct ThemeSpec {
    pub meta:         ThemeMeta,
    pub imports:      Vec<String>,
+   pub properties:   BTreeMap<String, String>,
    pub root:         BTreeMap<String, String>,
    pub dark:         BTreeMap<String, String>,
    pub light:        BTreeMap<String, String>,
+   pub containers:   Vec<ContainerBlock>,
    pub radius_scale: Option<f32>,
    pub font_primary: Option<String>,
    pub font_code:    Option<String>,
@@ -110,15 +113,24 @@ fn spec_from_parsed(parsed: crate::css::ParsedCss) -> ThemeSpec {
          .root
          .get("--font-primary")
          .or_else(|| parsed.root.get("--font-display"))
+         .or_else(|| parsed.root.get("--font"))
          .map(String::as_str),
    );
-   let font_code = extract_font_family(parsed.root.get("--font-code").map(String::as_str));
+   let font_code = extract_font_family(
+      parsed
+         .root
+         .get("--font-code")
+         .or_else(|| parsed.root.get("--code-font"))
+         .map(String::as_str),
+   );
    ThemeSpec {
       meta: parsed.meta,
       imports: parsed.imports,
+      properties: parsed.properties,
       root: parsed.root,
       dark: parsed.dark,
       light: parsed.light,
+      containers: parsed.containers,
       radius_scale,
       font_primary,
       font_code,
@@ -238,6 +250,12 @@ impl ThemeSpec {
             out.imports.push(url.clone());
          }
       }
+      out.properties.extend(
+         overlay
+            .properties
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone())),
+      );
       out.root.extend(
          overlay
             .root
@@ -256,6 +274,7 @@ impl ThemeSpec {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
       );
+      out.containers.extend(overlay.containers.iter().cloned());
       if overlay.radius_scale.is_some() {
          out.radius_scale = overlay.radius_scale;
       }
@@ -273,11 +292,20 @@ impl ThemeSpec {
    #[must_use]
    pub fn resolve(&self, base_mode: ThemeMode) -> ResolvedPalette {
       let mode = self.meta.mode.unwrap_or(base_mode);
-      let mut raw = self.root.clone();
       let scoped = match mode {
          ThemeMode::Dark => &self.dark,
          ThemeMode::Light => &self.light,
       };
+      let mut cond_raw = self.properties.clone();
+      cond_raw.extend(self.root.iter().map(|(k, v)| (k.clone(), v.clone())));
+      cond_raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
+      let cond_resolved = resolve_all_vars(&cond_raw);
+
+      let mut raw = self.properties.clone();
+      for block in &self.containers {
+         apply_container_block(block, &cond_resolved, mode, &mut raw);
+      }
+      raw.extend(self.root.iter().map(|(k, v)| (k.clone(), v.clone())));
       raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
 
       let resolved_vars = resolve_all_vars(&raw);
@@ -286,11 +314,17 @@ impl ThemeSpec {
          resolved_vars
             .get("--font-primary")
             .or_else(|| resolved_vars.get("--font-display"))
+            .or_else(|| resolved_vars.get("--font"))
             .map(String::as_str),
       )
       .or_else(|| self.font_primary.clone());
-      let font_code = extract_font_family(resolved_vars.get("--font-code").map(String::as_str))
-         .or_else(|| self.font_code.clone());
+      let font_code = extract_font_family(
+         resolved_vars
+            .get("--font-code")
+            .or_else(|| resolved_vars.get("--code-font"))
+            .map(String::as_str),
+      )
+      .or_else(|| self.font_code.clone());
       let tokens = build_token_map(&resolved_vars, mode);
       ResolvedPalette {
          mode,
@@ -305,5 +339,38 @@ impl ThemeSpec {
    #[must_use]
    pub fn is_active(&self) -> bool {
       self.resolve(ThemeMode::Dark).is_active() || self.resolve(ThemeMode::Light).is_active()
+   }
+}
+
+fn apply_container_block(
+   block: &ContainerBlock,
+   cond_resolved: &BTreeMap<String, String>,
+   mode: ThemeMode,
+   out: &mut BTreeMap<String, String>,
+) {
+   let matches = block.conditions.iter().all(|(var, expected)| {
+      cond_resolved
+         .get(var)
+         .or_else(|| out.get(var))
+         .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected.trim()))
+   });
+   if !matches {
+      return;
+   }
+   out.extend(
+      block
+         .body
+         .properties
+         .iter()
+         .map(|(k, v)| (k.clone(), v.clone())),
+   );
+   out.extend(block.body.root.iter().map(|(k, v)| (k.clone(), v.clone())));
+   let scoped = match mode {
+      ThemeMode::Dark => &block.body.dark,
+      ThemeMode::Light => &block.body.light,
+   };
+   out.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
+   for child in &block.body.containers {
+      apply_container_block(child, cond_resolved, mode, out);
    }
 }

@@ -47,16 +47,25 @@ pub struct ThemeMeta {
    pub mode:        Option<ThemeMode>,
 }
 
+/// Conditional `@container ... style(--var: value)` block parsed recursively.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerBlock {
+   pub conditions: Vec<(String, String)>,
+   pub body:       ParsedCss,
+}
+
 /// Raw custom properties and top-level `@import` targets extracted from a
 /// `.theme.css` stylesheet, split by `:root` vs `.theme-dark` vs
 /// `.theme-light` selector blocks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedCss {
-   pub meta:    ThemeMeta,
-   pub imports: Vec<String>,
-   pub root:    BTreeMap<String, String>,
-   pub dark:    BTreeMap<String, String>,
-   pub light:   BTreeMap<String, String>,
+   pub meta:       ThemeMeta,
+   pub imports:    Vec<String>,
+   pub properties: BTreeMap<String, String>,
+   pub root:       BTreeMap<String, String>,
+   pub dark:       BTreeMap<String, String>,
+   pub light:      BTreeMap<String, String>,
+   pub containers: Vec<ContainerBlock>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +108,34 @@ fn is_dark_token(token: &str) -> bool {
    )
 }
 
+fn strip_not_pseudo(part: &str) -> String {
+   let mut out = String::with_capacity(part.len());
+   let bytes = part.as_bytes();
+   let mut i = 0;
+   while i < bytes.len() {
+      if bytes[i..].len() >= 5 && bytes[i..i + 5].eq_ignore_ascii_case(b":not(") {
+         i += 5;
+         let mut depth = 1usize;
+         while i < bytes.len() && depth > 0 {
+            if bytes[i] == b'(' {
+               depth += 1;
+            } else if bytes[i] == b')' {
+               depth -= 1;
+            }
+            i += 1;
+         }
+         continue;
+      }
+      if let Some(ch) = part[i..].chars().next() {
+         out.push(ch);
+         i += ch.len_utf8();
+      } else {
+         break;
+      }
+   }
+   out
+}
+
 /// Splits a compound selector (like `:root.theme-dark` or `html.theme-light`)
 /// into its constituent simple tokens and classifies its scope, or returns
 /// `None` if it targets a component (such as `.sidebar` or `.chat`).
@@ -112,12 +149,16 @@ fn classify_single_selector(selector: &str) -> Option<Scope> {
    let mut has_dark = false;
    let mut has_light = false;
    let mut any_token = false;
-   for part in trimmed.split_ascii_whitespace() {
-      if matches!(part, ">" | "+" | "~") {
+   for raw_part in trimmed.split_ascii_whitespace() {
+      if matches!(raw_part, ">" | "+" | "~") {
+         return None;
+      }
+      let stripped = strip_not_pseudo(raw_part);
+      if stripped.is_empty() {
          return None;
       }
       // Split compound tokens at `.`, `#`, `:` boundaries.
-      let lower = part.to_ascii_lowercase();
+      let lower = stripped.to_ascii_lowercase();
       let mut start = 0usize;
       let bytes = lower.as_bytes();
       for i in 1..bytes.len() {
@@ -232,8 +273,24 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
    (clean, meta)
 }
 
-/// Extracts `--name: value` declarations from a single declaration block body.
-fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
+const fn canary_bit(val: &str) -> Option<u8> {
+   if val.eq_ignore_ascii_case("red") {
+      Some(1 << 0)
+   } else if val.eq_ignore_ascii_case("yellow") {
+      Some(1 << 1)
+   } else if val.eq_ignore_ascii_case("lime") {
+      Some(1 << 2)
+   } else if val.eq_ignore_ascii_case("blue") {
+      Some(1 << 3)
+   } else if val.eq_ignore_ascii_case("magenta") {
+      Some(1 << 4)
+   } else {
+      None
+   }
+}
+
+fn scan_declarations(body: &str) -> Vec<(String, String)> {
+   let mut decls = Vec::new();
    let mut pos = 0;
    let bytes = body.as_bytes();
    while pos < bytes.len() {
@@ -280,14 +337,41 @@ fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
          continue;
       };
       let name = body[start..colon].trim();
-      if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
+      if name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
          continue;
       }
       let raw_val = body[colon + 1..end].trim();
       let val = strip_important(raw_val);
       if !val.is_empty() {
-         out.insert(name.to_ascii_lowercase(), val.to_owned());
+         decls.push((name.to_ascii_lowercase(), val.to_owned()));
       }
+   }
+   decls
+}
+
+/// Extracts `--name: value` declarations from a single declaration block body,
+/// stripping cyclic Electron debug-canary rainbow tokens when present in bulk.
+fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
+   let decls = scan_declarations(body);
+   let mut canary_count = 0usize;
+   let mut canary_mask = 0u8;
+   for (name, val) in &decls {
+      if name.starts_with("--")
+         && let Some(bit) = canary_bit(val)
+      {
+         canary_count += 1;
+         canary_mask |= bit;
+      }
+   }
+   let strip_canaries = canary_count >= 10 && canary_mask.count_ones() >= 4;
+   for (name, val) in decls {
+      if !name.starts_with("--") {
+         continue;
+      }
+      if strip_canaries && canary_bit(&val).is_some() {
+         continue;
+      }
+      out.insert(name, val);
    }
 }
 
@@ -469,6 +553,92 @@ const fn scan_block_body_end(bytes: &[u8], mut pos: usize) -> usize {
    pos
 }
 
+fn parse_property_rule(selector: &str, body: &str, parsed: &mut ParsedCss) {
+   let Some(prefix) = selector.get(..9) else {
+      return;
+   };
+   if !prefix.eq_ignore_ascii_case("@property") {
+      return;
+   }
+   let prop_name = selector[9..].trim();
+   if !prop_name.starts_with("--")
+      || prop_name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')'])
+   {
+      return;
+   }
+   for (name, val) in scan_declarations(body) {
+      if name == "initial-value" {
+         parsed.properties.insert(prop_name.to_ascii_lowercase(), val);
+      }
+   }
+}
+
+fn parse_container_conditions(selector: &str) -> Option<Vec<(String, String)>> {
+   let prefix = selector.get(..10)?;
+   if !prefix.eq_ignore_ascii_case("@container") {
+      return None;
+   }
+   let mut conditions = Vec::new();
+   let mut rest = &selector[10..];
+   while let Some(idx) = rest
+      .as_bytes()
+      .windows(6)
+      .position(|w| w.eq_ignore_ascii_case(b"style("))
+   {
+      let after = &rest[idx + 6..];
+      let Some((inner, tail)) = split_balanced_paren(after) else {
+         break;
+      };
+      if let Some((var, val)) = inner.split_once(':') {
+         let var = var.trim();
+         let val = val.trim();
+         if var.starts_with("--") && !val.is_empty() {
+            conditions.push((var.to_ascii_lowercase(), val.to_owned()));
+         }
+      }
+      rest = tail;
+   }
+   (!conditions.is_empty()).then_some(conditions)
+}
+
+fn parse_at_rule(
+   selector: &str,
+   body: &str,
+   depth: usize,
+   forced_scope: Option<Scope>,
+   parsed: &mut ParsedCss,
+) {
+   if selector
+      .get(..9)
+      .is_some_and(|p| p.eq_ignore_ascii_case("@property"))
+   {
+      parse_property_rule(selector, body, parsed);
+      return;
+   }
+   if depth >= MAX_MEDIA_DEPTH || !body.contains('{') {
+      return;
+   }
+   if let Some(conditions) = parse_container_conditions(selector) {
+      let mut child = ParsedCss::default();
+      parse_blocks(body, depth + 1, forced_scope, &mut child);
+      parsed.containers.push(ContainerBlock {
+         conditions,
+         body: child,
+      });
+      return;
+   }
+   if let Some(media_scope) = classify_media(selector) {
+      let combined = match (forced_scope, media_scope) {
+         (None, s) => Some(s),
+         (Some(prev), s) if prev == s => Some(s),
+         _ => None,
+      };
+      if let Some(next_scope) = combined {
+         parse_blocks(body, depth + 1, Some(next_scope), parsed);
+      }
+   }
+}
+
 fn parse_blocks(
    clean: &str,
    depth: usize,
@@ -493,19 +663,7 @@ fn parse_blocks(
       found_block = true;
 
       if selector.starts_with('@') {
-         if depth < MAX_MEDIA_DEPTH
-            && body.contains('{')
-            && let Some(media_scope) = classify_media(selector)
-         {
-            let combined = match (forced_scope, media_scope) {
-               (None, s) => Some(s),
-               (Some(prev), s) if prev == s => Some(s),
-               _ => None,
-            };
-            if let Some(next_scope) = combined {
-               parse_blocks(body, depth + 1, Some(next_scope), parsed);
-            }
-         }
+         parse_at_rule(selector, body, depth, forced_scope, parsed);
          continue;
       }
 

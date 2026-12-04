@@ -74,9 +74,11 @@ impl From<ThemeManifest> for ThemeSpec {
             ..ThemeMeta::default()
          },
          imports:      Vec::new(),
+         properties:   BTreeMap::new(),
          root:         normalize_map(manifest.tokens),
          dark:         normalize_map(manifest.dark_tokens),
          light:        normalize_map(manifest.light_tokens),
+         containers:   Vec::new(),
          radius_scale: manifest.radius_scale.filter(|v| (0.0..=2.5).contains(v)),
          font_primary: manifest.font_primary,
          font_code:    manifest.font_code,

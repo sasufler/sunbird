@@ -1266,10 +1266,25 @@ fn sync_radius_scale(scale: Option<f32>) -> u32 {
    bits
 }
 
+fn installed_font_family(requested: Option<&str>) -> Option<&str> {
+   static SYSTEM_FONTS: LazyLock<Vec<String>> = LazyLock::new(crate::gpui_font::families);
+   let wanted = requested?.trim();
+   if wanted.is_empty() {
+      return None;
+   }
+   SYSTEM_FONTS
+      .iter()
+      .find(|f| f.eq_ignore_ascii_case(wanted))
+      .map(String::as_str)
+}
+
 fn sync_theme_fonts(cached: Option<&CachedSpec>, base_mode: ThemeMode) {
    let (main, code) = cached.map_or((None, None), |c| {
       let pal = c.for_mode(base_mode);
-      (pal.font_primary.as_deref(), pal.font_code.as_deref())
+      (
+         installed_font_family(pal.font_primary.as_deref()),
+         installed_font_family(pal.font_code.as_deref()),
+      )
    });
    if main.is_some() || code.is_some() {
       if crate::gpui_font::is_supported() && !crate::looks::has_font_owner() {

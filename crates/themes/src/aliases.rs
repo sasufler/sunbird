@@ -15,7 +15,13 @@ use crate::{
 pub(crate) fn is_control_var(name: &str) -> bool {
    matches!(
       name,
-      "--radius-scale" | "--font-primary" | "--font-display" | "--font-code" | "--font-headline"
+      "--radius-scale"
+         | "--font-primary"
+         | "--font-display"
+         | "--font-code"
+         | "--font-headline"
+         | "--font"
+         | "--code-font"
    )
 }
 
@@ -50,19 +56,41 @@ fn is_alias_only(name: &str) -> bool {
          | "--accent-3"
          | "--accent-4"
          | "--accent-5"
+         | "--accent-new"
          | "--main-color"
          | "--hover-color"
          | "--blurple"
          | "--discord-blurple"
          | "--ui-border-color"
+         | "--border"
+         | "--border-light"
+         | "--border-hover"
+         | "--button-border"
+         | "--hover"
+         | "--active"
+         | "--active-2"
+         | "--message-hover"
+         | "--mention"
+         | "--mention-hover"
+         | "--reply"
+         | "--reply-hover"
+         | "--text-0"
          | "--text-1"
          | "--text-2"
          | "--text-3"
          | "--text-4"
+         | "--text-5"
+         | "--online"
+         | "--idle"
+         | "--dnd"
+         | "--offline"
+         | "--streaming"
          | "--online-color"
          | "--idle-color"
          | "--dnd-color"
          | "--offline-color"
+         | "--white"
+         | "--white-500"
    )
 }
 
@@ -83,7 +111,7 @@ fn expand_surfaces(
       "--bg-overlay-app-frame",
       "--primary-700",
       "--primary-800",
-      "--bg-1",
+      "--bg-4",
    ]);
    let secondary = pick(vars, &[
       "--bg-secondary",
@@ -93,7 +121,7 @@ fn expand_surfaces(
       "--bg-overlay-2",
       "--primary-630",
       "--primary-660",
-      "--bg-2",
+      "--bg-3",
    ]);
    let primary = pick(vars, &[
       "--bg-primary",
@@ -102,6 +130,7 @@ fn expand_surfaces(
       "--bg-base-primary",
       "--bg-overlay-chat",
       "--primary-600",
+      "--bg-4",
       "--bg-3",
    ]);
    let elevated = pick(vars, &[
@@ -111,7 +140,8 @@ fn expand_surfaces(
       "--background-modifier-hover",
       "--bg-overlay-3",
       "--bg-overlay-4",
-      "--bg-4",
+      "--bg-2",
+      "--bg-1",
    ]);
 
    let chat_input = pick(vars, &["--channeltextarea-background"]);
@@ -122,14 +152,20 @@ fn expand_surfaces(
       tokens.insert("channeltextarea-background".to_owned(), chat_input);
    }
 
-   for (src, dst) in [
-      ("--background-accent", "background-accent"),
-      ("--background-message-hover", "background-message-hover"),
-      ("--background-mentioned", "background-mentioned"),
-      ("--background-mentioned-hover", "background-mentioned-hover"),
+   for (srcs, dsts) in [
+      (&["--hover"][..], &["background-mod-subtle", "background-modifier-hover"][..]),
+      (&["--active"], &["background-mod-normal", "background-modifier-active", "background-modifier-selected"]),
+      (&["--background-accent"], &["background-accent"]),
+      (&["--background-message-hover", "--message-hover"], &["background-message-hover", "message-background-hover"]),
+      (&["--background-mentioned", "--mention"], &["background-mentioned", "message-mentioned-background-default"]),
+      (&["--background-mentioned-hover", "--mention-hover"], &["background-mentioned-hover", "message-mentioned-background-hover"]),
+      (&["--reply"], &["message-highlight-background-default"]),
+      (&["--reply-hover"], &["message-highlight-background-hover"]),
    ] {
-      if let Some(c) = pick(vars, &[src]) {
-         tokens.insert(dst.to_owned(), c);
+      if let Some(c) = pick(vars, srcs) {
+         for dst in dsts {
+            tokens.insert((*dst).to_owned(), c);
+         }
       }
    }
 }
@@ -217,9 +253,9 @@ fn expand_accent(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, 
       "--brand-500",
       "--blurple",
       "--discord-blurple",
-      "--accent-1",
       "--accent-2",
       "--accent-3",
+      "--accent-1",
       "--accent-4",
       "--accent-5",
    ]) else {
@@ -266,10 +302,11 @@ fn expand_text_and_borders(
       "--text-normal",
       "--text-default",
       "--text-primary",
-      "--text-1",
+      "--text-3",
       "--text-2",
+      "--text-1",
    ]) {
-      let strong = pick(vars, &["--header-primary"]).unwrap_or_else(|| {
+      let strong = pick(vars, &["--header-primary", "--text-2", "--text-1"]).unwrap_or_else(|| {
          match mode {
             ThemeMode::Dark => normal.shift_lightness(0.06),
             ThemeMode::Light => normal.shift_lightness(-0.06),
@@ -322,8 +359,9 @@ fn expand_text_and_borders(
       "--header-secondary",
       "--channels-default",
       "--interactive-muted",
-      "--text-3",
+      "--text-5",
       "--text-4",
+      "--text-3",
    ]) {
       let subtle = match mode {
          ThemeMode::Dark => muted.shift_lightness(-0.05),
@@ -358,6 +396,8 @@ fn expand_borders(
       "--background-modifier-accent",
       "--border-subtle",
       "--border-normal",
+      "--border",
+      "--border-light",
    ]) {
       let strong = match mode {
          ThemeMode::Dark => border.shift_lightness(0.08),
@@ -379,17 +419,17 @@ fn expand_borders(
 }
 
 fn expand_status(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
-   if let Some(positive) = pick(vars, &["--status-positive", "--online-color", "--green-360"]) {
+   if let Some(positive) = pick(vars, &["--status-positive", "--online", "--online-color", "--green-360"]) {
       for name in ["status-positive", "text-feedback-positive", "icon-feedback-positive"] {
          tokens.insert(name.to_owned(), positive);
       }
    }
-   if let Some(warning) = pick(vars, &["--status-warning", "--idle-color", "--yellow-300"]) {
+   if let Some(warning) = pick(vars, &["--status-warning", "--idle", "--idle-color", "--yellow-300"]) {
       for name in ["status-warning", "text-feedback-warning", "icon-feedback-warning"] {
          tokens.insert(name.to_owned(), warning);
       }
    }
-   if let Some(danger) = pick(vars, &["--status-danger", "--dnd-color", "--red-400"]) {
+   if let Some(danger) = pick(vars, &["--status-danger", "--dnd", "--dnd-color", "--red-400"]) {
       for name in [
          "status-danger",
          "text-feedback-critical",
@@ -399,7 +439,7 @@ fn expand_status(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, 
          tokens.insert(name.to_owned(), danger);
       }
    }
-   if let Some(offline) = pick(vars, &["--offline-color"]) {
+   if let Some(offline) = pick(vars, &["--offline", "--offline-color"]) {
       tokens.insert("status-offline".to_owned(), offline);
    }
    if let Some(link) = pick(vars, &["--text-link"]) {
