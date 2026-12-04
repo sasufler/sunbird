@@ -1225,75 +1225,13 @@ impl Platform for Desktop {
          // A libdiscord command (`{"type": name, ...args}`) and its JSON reply,
          // for developing plugins. Like `/eval`, it acts as the account.
          ("POST", "/commands") => Some(command_route(&request.body)),
-         ("GET", "/themes/tokens") => {
-            let names = remote::query_param(&request.query, "names").and_then(|raw| {
-               let list: Vec<String> = raw
-                  .split(',')
-                  .map(|part| part.trim().to_owned())
-                  .filter(|part| !part.is_empty())
-                  .collect();
-               (!list.is_empty()).then_some(list)
-            });
-            Some(remote::ok_json(&mana_theme::debug_tokens(names.as_deref())))
-         },
-         ("POST", "/themes/reload") => {
-            #[derive(serde::Serialize)]
-            struct ReloadReply {
-               reloaded: bool,
-               active:   bool,
-            }
-            if mana_theme::is_supported() {
-               match mana_theme::reload_active() {
-                  Ok(reloaded) => {
-                     Some(remote::ok_json(&ReloadReply {
-                        reloaded: reloaded.is_some(),
-                        active:   reloaded.unwrap_or(false),
-                     }))
-                  },
-                  Err(err) => Some(remote::err("400 Bad Request", &err)),
-               }
-            } else {
-               Some(remote::err(
-                  "503 Service Unavailable",
-                  "themes are not supported on this build",
-               ))
-            }
-         },
-         ("GET", "/themes/quick-css") => {
-            #[derive(serde::Serialize)]
-            struct QuickCssReply {
-               quick_css: String,
-            }
-            Some(remote::ok_json(&QuickCssReply {
-               quick_css: mana_theme::quick_css(),
-            }))
-         },
-         ("POST", "/themes/quick-css") => {
-            #[derive(serde::Deserialize)]
-            struct QuickCssBody {
-               css: String,
-            }
-            #[derive(serde::Serialize)]
-            struct QuickCssSaved {
-               saved: bool,
-            }
-            if !mana_theme::is_supported() {
-               return Some(remote::err(
-                  "503 Service Unavailable",
-                  "themes are not supported on this build",
-               ));
-            }
-            let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(&request.body) else {
-               return Some(remote::err(
-                  "400 Bad Request",
-                  "expected JSON body {\"css\": \"...\"}",
-               ));
-            };
-            match mana_theme::set_quick_css(&parsed.css) {
-               Ok(()) => Some(remote::ok_json(&QuickCssSaved { saved: true })),
-               Err(err) => Some(remote::err("409 Conflict", &err)),
-            }
-         },
+         ("GET", "/themes") => Some(theme_list_route()),
+         ("POST", "/themes/toggle") => Some(theme_toggle_route(&request.body)),
+         ("POST", "/themes/install") => Some(theme_install_route(&request.body)),
+         ("GET", "/themes/tokens") => Some(theme_tokens_route(&request.query)),
+         ("POST", "/themes/reload") => Some(theme_reload_route()),
+         ("GET", "/themes/quick-css") => Some(theme_quick_css_get_route()),
+         ("POST", "/themes/quick-css") => Some(theme_quick_css_post_route(&request.body)),
          #[cfg(all(target_os = "macos", debug_assertions))]
          ("GET", "/ui/screen") => Some(screen()),
          #[cfg(all(target_os = "macos", debug_assertions))]
@@ -1305,11 +1243,12 @@ impl Platform for Desktop {
    fn routes(&self) -> &'static str {
       if cfg!(all(target_os = "macos", debug_assertions)) {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen, POST /ui/input"
+          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET \
+          /themes/quick-css, POST /themes/quick-css, GET /ui/screen, POST /ui/input"
       } else {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET \
+          /themes/quick-css, POST /themes/quick-css"
       }
    }
 
@@ -1563,6 +1502,174 @@ fn start_shell() -> String {
    remote::set_flag(true);
    remote::ensure_started();
    remote::dashboard_url()
+}
+
+fn theme_list_route() -> remote::Reply {
+   #[derive(serde::Serialize)]
+   struct ThemeItem {
+      file:        String,
+      name:        String,
+      description: Option<String>,
+      author:      Option<String>,
+      version:     Option<String>,
+      source:      Option<String>,
+      enabled:     bool,
+   }
+   #[derive(serde::Serialize)]
+   struct ThemesReply {
+      supported:       bool,
+      enabled:         Vec<String>,
+      quick_css_bytes: usize,
+      themes:          Vec<ThemeItem>,
+   }
+   let themes = gpui_theme::list(&looks::themes_dir())
+      .into_iter()
+      .map(|theme| {
+         let enabled = mana_theme::is_enabled(&theme.file);
+         ThemeItem {
+            file: theme.file,
+            name: theme.name,
+            description: theme.description,
+            author: theme.author,
+            version: theme.version,
+            source: theme.source,
+            enabled,
+         }
+      })
+      .collect();
+   remote::ok_json(&ThemesReply {
+      supported: mana_theme::is_supported(),
+      enabled: mana_theme::enabled_files(),
+      quick_css_bytes: mana_theme::quick_css().len(),
+      themes,
+   })
+}
+
+fn theme_toggle_route(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct ToggleBody {
+      file:    String,
+      enabled: bool,
+   }
+   #[derive(serde::Serialize)]
+   struct ToggleReply {
+      active: bool,
+   }
+   if !mana_theme::is_supported() {
+      return remote::err(
+         "503 Service Unavailable",
+         "themes are not supported on this build",
+      );
+   }
+   let Ok(parsed) = serde_json::from_slice::<ToggleBody>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"file\": \"...\", \"enabled\": true}",
+      );
+   };
+   match mana_theme::toggle_file(&looks::themes_dir(), &parsed.file, parsed.enabled) {
+      Ok(active) => remote::ok_json(&ToggleReply { active }),
+      Err(err) => remote::err("400 Bad Request", &err),
+   }
+}
+
+fn theme_install_route(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct InstallBody {
+      url: String,
+   }
+   #[derive(serde::Serialize)]
+   struct InstallReply {
+      file: String,
+   }
+   if !mana_theme::is_supported() {
+      return remote::err(
+         "503 Service Unavailable",
+         "themes are not supported on this build",
+      );
+   }
+   let Ok(parsed) = serde_json::from_slice::<InstallBody>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"url\": \"https://...\"}",
+      );
+   };
+   match mana_theme::install_theme_url(&looks::themes_dir(), &parsed.url) {
+      Ok(file) => remote::ok_json(&InstallReply { file }),
+      Err(err) => remote::err("400 Bad Request", &err),
+   }
+}
+
+fn theme_tokens_route(query: &str) -> remote::Reply {
+   let names = remote::query_param(query, "names").and_then(|raw| {
+      let list: Vec<String> = raw
+         .split(',')
+         .map(|part| part.trim().to_owned())
+         .filter(|part| !part.is_empty())
+         .collect();
+      (!list.is_empty()).then_some(list)
+   });
+   remote::ok_json(&mana_theme::debug_tokens(names.as_deref()))
+}
+
+fn theme_reload_route() -> remote::Reply {
+   #[derive(serde::Serialize)]
+   struct ReloadReply {
+      reloaded: bool,
+      active:   bool,
+   }
+   if !mana_theme::is_supported() {
+      return remote::err(
+         "503 Service Unavailable",
+         "themes are not supported on this build",
+      );
+   }
+   match mana_theme::reload_active() {
+      Ok(reloaded) => {
+         remote::ok_json(&ReloadReply {
+            reloaded: reloaded.is_some(),
+            active:   reloaded.unwrap_or(false),
+         })
+      },
+      Err(err) => remote::err("400 Bad Request", &err),
+   }
+}
+
+fn theme_quick_css_get_route() -> remote::Reply {
+   #[derive(serde::Serialize)]
+   struct QuickCssReply {
+      quick_css: String,
+   }
+   remote::ok_json(&QuickCssReply {
+      quick_css: mana_theme::quick_css(),
+   })
+}
+
+fn theme_quick_css_post_route(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct QuickCssBody {
+      css: String,
+   }
+   #[derive(serde::Serialize)]
+   struct QuickCssSaved {
+      saved: bool,
+   }
+   if !mana_theme::is_supported() {
+      return remote::err(
+         "503 Service Unavailable",
+         "themes are not supported on this build",
+      );
+   }
+   let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"css\": \"...\"}",
+      );
+   };
+   match mana_theme::set_quick_css(&parsed.css) {
+      Ok(()) => remote::ok_json(&QuickCssSaved { saved: true }),
+      Err(err) => remote::err("409 Conflict", &err),
+   }
 }
 
 fn dialog(body: &[u8], sheet: bool) -> remote::Reply {

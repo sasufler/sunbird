@@ -13,7 +13,10 @@ use crate::{
 
 /// Non-color control variables that must never be passed as Mana color tokens.
 pub(crate) fn is_control_var(name: &str) -> bool {
-   name == "--radius-scale"
+   matches!(
+      name,
+      "--radius-scale" | "--font-primary" | "--font-display" | "--font-code" | "--font-headline"
+   )
 }
 
 /// High-level shorthand aliases that expand to semantic families rather than
@@ -29,15 +32,37 @@ fn is_alias_only(name: &str) -> bool {
          | "--bg-secondary"
          | "--bg-primary"
          | "--bg-elevated"
+         | "--bg-floating"
+         | "--bg-overlay-app-frame"
+         | "--bg-overlay-chat"
+         | "--bg-overlay-2"
+         | "--bg-overlay-3"
+         | "--bg-overlay-4"
+         | "--primary-600"
+         | "--primary-630"
+         | "--primary-660"
+         | "--primary-700"
+         | "--primary-800"
          | "--accent-color"
          | "--accent"
          | "--accent-1"
          | "--accent-2"
+         | "--accent-3"
+         | "--accent-4"
+         | "--accent-5"
+         | "--main-color"
+         | "--hover-color"
+         | "--blurple"
+         | "--discord-blurple"
          | "--ui-border-color"
          | "--text-1"
          | "--text-2"
          | "--text-3"
          | "--text-4"
+         | "--online-color"
+         | "--idle-color"
+         | "--dnd-color"
+         | "--offline-color"
    )
 }
 
@@ -53,104 +78,158 @@ fn expand_surfaces(
    let tertiary = pick(vars, &[
       "--bg-tertiary",
       "--background-tertiary",
+      "--background-base-lowest",
       "--bg-base-tertiary",
+      "--bg-overlay-app-frame",
+      "--primary-700",
+      "--primary-800",
       "--bg-1",
    ]);
    let secondary = pick(vars, &[
       "--bg-secondary",
       "--background-secondary",
+      "--background-base-lower",
       "--bg-base-secondary",
+      "--bg-overlay-2",
+      "--primary-630",
+      "--primary-660",
       "--bg-2",
    ]);
    let primary = pick(vars, &[
       "--bg-primary",
       "--background-primary",
+      "--background-base-low",
       "--bg-base-primary",
+      "--bg-overlay-chat",
+      "--primary-600",
       "--bg-3",
    ]);
    let elevated = pick(vars, &[
       "--bg-elevated",
+      "--bg-floating",
       "--background-floating",
       "--background-modifier-hover",
+      "--bg-overlay-3",
+      "--bg-overlay-4",
       "--bg-4",
    ]);
 
+   let chat_input = pick(vars, &["--channeltextarea-background"]);
    if let Some(base) = primary.or(secondary).or(tertiary).or(elevated) {
-      let step = match mode {
-         ThemeMode::Dark => 1.0_f32,
-         ThemeMode::Light => -1.0_f32,
-      };
-      let primary = primary.unwrap_or(base);
-      let secondary = secondary.unwrap_or_else(|| primary.shift_lightness(-0.03));
-      let tertiary = tertiary.unwrap_or_else(|| secondary.shift_lightness(-0.03));
-      let elevated = elevated.unwrap_or_else(|| primary.shift_lightness(0.05 * step));
-      let highest = elevated.shift_lightness(0.04 * step);
-      let hover = primary.shift_lightness(0.04 * step);
-      let active = primary.shift_lightness(0.07 * step);
-      let subtle = primary.mix(elevated, 0.55);
-
-      for (name, color) in [
-         ("background-base-lowest", tertiary),
-         ("bg-base-tertiary", tertiary),
-         ("background-tertiary", tertiary),
-         ("background-base-lower", secondary),
-         ("bg-base-secondary", secondary),
-         ("background-secondary", secondary),
-         ("background-secondary-alt", tertiary.mix(secondary, 0.5)),
-         ("background-base-low", primary),
-         ("bg-base-primary", primary),
-         ("background-primary", primary),
-         ("chat-background-default", primary),
-         ("home-background", primary),
-         ("background-surface-high", elevated),
-         ("background-surface-higher", highest),
-         (
-            "background-surface-highest",
-            highest.shift_lightness(0.03 * step),
-         ),
-         ("background-floating", elevated),
-         ("bg-surface-overlay", elevated),
-         ("bg-surface-raised", elevated),
-         ("card-background-default", secondary),
-         ("card-primary-bg", secondary),
-         ("card-secondary-bg", tertiary),
-         ("modal-background", primary),
-         ("modal-footer-background", secondary),
-         ("input-background-default", tertiary.mix(secondary, 0.5)),
-         ("background-mod-subtle", subtle.with_alpha(128)),
-         ("background-mod-normal", hover.with_alpha(170)),
-         ("background-mod-strong", active.with_alpha(200)),
-         ("background-modifier-hover", hover.with_alpha(128)),
-         ("background-modifier-active", active.with_alpha(165)),
-         ("background-modifier-selected", active.with_alpha(180)),
-      ] {
-         tokens.insert(name.to_owned(), color);
-      }
-
-      let chat_input =
-         pick(vars, &["--channeltextarea-background"]).unwrap_or_else(|| primary.mix(elevated, 0.65));
-      tokens.insert("chat-input-container-background".to_owned(), chat_input);
-      tokens.insert("channeltextarea-background".to_owned(), chat_input);
-   } else if let Some(chat_input) = pick(vars, &["--channeltextarea-background"]) {
+      expand_surface_hierarchy(base, primary, secondary, tertiary, elevated, chat_input, mode, tokens);
+   } else if let Some(chat_input) = chat_input {
       tokens.insert("chat-input-container-background".to_owned(), chat_input);
       tokens.insert("channeltextarea-background".to_owned(), chat_input);
    }
+
+   for (src, dst) in [
+      ("--background-accent", "background-accent"),
+      ("--background-message-hover", "background-message-hover"),
+      ("--background-mentioned", "background-mentioned"),
+      ("--background-mentioned-hover", "background-mentioned-hover"),
+   ] {
+      if let Some(c) = pick(vars, &[src]) {
+         tokens.insert(dst.to_owned(), c);
+      }
+   }
+}
+
+#[expect(
+   clippy::too_many_arguments,
+   reason = "surface scale helper shares caller's resolved base layers"
+)]
+fn expand_surface_hierarchy(
+   base: Color,
+   primary: Option<Color>,
+   secondary: Option<Color>,
+   tertiary: Option<Color>,
+   elevated: Option<Color>,
+   chat_input: Option<Color>,
+   mode: ThemeMode,
+   tokens: &mut BTreeMap<String, Color>,
+) {
+   let step = match mode {
+      ThemeMode::Dark => 1.0_f32,
+      ThemeMode::Light => -1.0_f32,
+   };
+   let primary = primary.unwrap_or(base);
+   let secondary = secondary.unwrap_or_else(|| primary.shift_lightness(-0.03));
+   let tertiary = tertiary.unwrap_or_else(|| secondary.shift_lightness(-0.03));
+   let elevated = elevated.unwrap_or_else(|| primary.shift_lightness(0.05 * step));
+   let highest = elevated.shift_lightness(0.04 * step);
+   let hover = primary.shift_lightness(0.04 * step);
+   let active = primary.shift_lightness(0.07 * step);
+   let subtle = primary.mix(elevated, 0.55);
+
+   for (name, color) in [
+      ("background-base-lowest", tertiary),
+      ("bg-base-tertiary", tertiary),
+      ("background-tertiary", tertiary),
+      ("background-base-lower", secondary),
+      ("bg-base-secondary", secondary),
+      ("background-secondary", secondary),
+      ("background-secondary-alt", tertiary.mix(secondary, 0.5)),
+      ("background-base-low", primary),
+      ("bg-base-primary", primary),
+      ("background-primary", primary),
+      ("chat-background-default", primary),
+      ("home-background", primary),
+      ("background-surface-high", elevated),
+      ("background-surface-higher", highest),
+      (
+         "background-surface-highest",
+         highest.shift_lightness(0.03 * step),
+      ),
+      ("background-floating", elevated),
+      ("bg-surface-overlay", elevated),
+      ("bg-surface-raised", elevated),
+      ("card-background-default", secondary),
+      ("card-primary-bg", secondary),
+      ("card-secondary-bg", tertiary),
+      ("modal-background", primary),
+      ("modal-footer-background", secondary),
+      ("input-background-default", tertiary.mix(secondary, 0.5)),
+      ("background-mod-subtle", subtle.with_alpha(128)),
+      ("background-mod-normal", hover.with_alpha(170)),
+      ("background-mod-strong", active.with_alpha(200)),
+      ("background-modifier-hover", hover.with_alpha(128)),
+      ("background-modifier-active", active.with_alpha(165)),
+      ("background-modifier-selected", active.with_alpha(180)),
+      ("scrollbar-auto-thumb", elevated),
+      ("scrollbar-thin-thumb", elevated),
+      ("scrollbar-auto-track", tertiary),
+   ] {
+      tokens.insert(name.to_owned(), color);
+   }
+
+   let chat_input = chat_input.unwrap_or_else(|| primary.mix(elevated, 0.65));
+   tokens.insert("chat-input-container-background".to_owned(), chat_input);
+   tokens.insert("channeltextarea-background".to_owned(), chat_input);
 }
 
 fn expand_accent(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
    let Some(accent) = pick(vars, &[
       "--accent-color",
       "--accent",
+      "--main-color",
       "--brand-experiment",
+      "--brand-experiment-500",
       "--brand-500",
+      "--blurple",
+      "--discord-blurple",
       "--accent-1",
       "--accent-2",
+      "--accent-3",
+      "--accent-4",
+      "--accent-5",
    ]) else {
       return;
    };
    let dir = if accent.to_hsla().l > 0.55 { -1.0 } else { 1.0 };
-   let hover = accent.shift_lightness(0.06 * dir);
-   let active = accent.shift_lightness(0.11 * dir);
+   let hover = pick(vars, &["--hover-color", "--brand-experiment-560"])
+      .unwrap_or_else(|| accent.shift_lightness(0.06 * dir));
+   let active = pick(vars, &["--brand-experiment-600"])
+      .unwrap_or_else(|| accent.shift_lightness(0.11 * dir));
    let on_accent = accent.readable_foreground();
    let mention_bg = accent.with_alpha(52);
 
@@ -183,18 +262,28 @@ fn expand_text_and_borders(
    mode: ThemeMode,
    tokens: &mut BTreeMap<String, Color>,
 ) {
-   if let Some(normal) = pick(vars, &["--text-normal", "--text-primary", "--text-1", "--text-2"]) {
-      let strong = match mode {
-         ThemeMode::Dark => normal.shift_lightness(0.06),
-         ThemeMode::Light => normal.shift_lightness(-0.06),
-      };
+   if let Some(normal) = pick(vars, &[
+      "--text-normal",
+      "--text-default",
+      "--text-primary",
+      "--text-1",
+      "--text-2",
+   ]) {
+      let strong = pick(vars, &["--header-primary"]).unwrap_or_else(|| {
+         match mode {
+            ThemeMode::Dark => normal.shift_lightness(0.06),
+            ThemeMode::Light => normal.shift_lightness(-0.06),
+         }
+      });
       for (name, color) in [
          ("text-default", normal),
          ("text-normal", normal),
          ("text-strong", strong),
          ("header-primary", strong),
          ("interactive-text-default", normal),
+         ("interactive-normal", normal),
          ("interactive-text-active", strong),
+         ("interactive-active", strong),
          ("icon-default", normal),
          ("icon-strong", strong),
       ] {
@@ -214,6 +303,7 @@ fn expand_text_and_borders(
             ("control-icon-only-icon-hover", strong),
             ("control-icon-only-icon-active", strong),
             ("interactive-text-hover", strong),
+            ("interactive-hover", strong),
             ("interactive-icon-hover", strong),
             ("interactive-icon-active", strong),
             ("tab-label-text-focused", strong),
@@ -229,6 +319,9 @@ fn expand_text_and_borders(
    if let Some(muted) = pick(vars, &[
       "--text-muted",
       "--text-secondary",
+      "--header-secondary",
+      "--channels-default",
+      "--interactive-muted",
       "--text-3",
       "--text-4",
    ]) {
@@ -241,7 +334,9 @@ fn expand_text_and_borders(
          ("text-subtle", subtle),
          ("header-secondary", muted),
          ("channels-default", muted),
+         ("channel-icon", muted),
          ("interactive-text-muted", muted),
+         ("interactive-muted", muted),
          ("icon-muted", muted),
          ("icon-subtle", subtle),
          ("input-placeholder-text-default", muted),
@@ -250,10 +345,19 @@ fn expand_text_and_borders(
       }
    }
 
+   expand_borders(vars, mode, tokens);
+}
+
+fn expand_borders(
+   vars: &BTreeMap<String, String>,
+   mode: ThemeMode,
+   tokens: &mut BTreeMap<String, Color>,
+) {
    if let Some(border) = pick(vars, &[
       "--ui-border-color",
       "--background-modifier-accent",
       "--border-subtle",
+      "--border-normal",
    ]) {
       let strong = match mode {
          ThemeMode::Dark => border.shift_lightness(0.08),
@@ -274,6 +378,35 @@ fn expand_text_and_borders(
    }
 }
 
+fn expand_status(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
+   if let Some(positive) = pick(vars, &["--status-positive", "--online-color", "--green-360"]) {
+      for name in ["status-positive", "text-feedback-positive", "icon-feedback-positive"] {
+         tokens.insert(name.to_owned(), positive);
+      }
+   }
+   if let Some(warning) = pick(vars, &["--status-warning", "--idle-color", "--yellow-300"]) {
+      for name in ["status-warning", "text-feedback-warning", "icon-feedback-warning"] {
+         tokens.insert(name.to_owned(), warning);
+      }
+   }
+   if let Some(danger) = pick(vars, &["--status-danger", "--dnd-color", "--red-400"]) {
+      for name in [
+         "status-danger",
+         "text-feedback-critical",
+         "icon-feedback-critical",
+         "button-danger-background",
+      ] {
+         tokens.insert(name.to_owned(), danger);
+      }
+   }
+   if let Some(offline) = pick(vars, &["--offline-color"]) {
+      tokens.insert("status-offline".to_owned(), offline);
+   }
+   if let Some(link) = pick(vars, &["--text-link"]) {
+      tokens.insert("text-link".to_owned(), link);
+   }
+}
+
 /// Expands high-level aliases first, then applies every explicit `--<token>`
 /// color override on top so direct Mana tokens always take precedence.
 #[must_use]
@@ -285,6 +418,7 @@ pub fn build_token_map(
    expand_surfaces(resolved_vars, mode, &mut tokens);
    expand_accent(resolved_vars, &mut tokens);
    expand_text_and_borders(resolved_vars, mode, &mut tokens);
+   expand_status(resolved_vars, &mut tokens);
 
    for (raw_key, raw_val) in resolved_vars {
       if is_control_var(raw_key) || is_alias_only(raw_key) {

@@ -45,11 +45,15 @@ use phoenix_themes::{
    ThemeConfig,
    ThemeMode,
    ThemeSpec,
-   load_active_spec,
+   delete_contained_theme,
+   load_active_spec_with_imports,
+   load_active_stack_with_imports,
    load_config,
    read_contained_theme,
+   sanitize_theme_filename,
    save_config,
    valid_theme_file,
+   write_contained_theme,
 };
 use serde::Serialize;
 
@@ -91,6 +95,7 @@ impl Hooks {
 static ORIG_SET_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+static THEME_FONTS_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
 static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
@@ -439,20 +444,143 @@ struct WatchSlot {
    /// Highest commit generation published to the watcher slot so an older
    /// overlapping commit can never overwrite a newer watch or clear.
    generation: u64,
-   watched:    Option<WatchedTheme>,
+   watched:    Option<WatchedStack>,
 }
 
 #[derive(Clone, Debug)]
-struct WatchedTheme {
-   themes_dir: PathBuf,
-   file:       String,
-   persisted:  bool,
-   generation: u64,
+struct WatchedFile {
+   file:    String,
    /// Metadata stamp of the contained file that was last applied.
-   stamp:      Option<FileStamp>,
+   stamp:   Option<FileStamp>,
    /// A changed stamp seen on the previous poll, applied once the next poll
    /// sees it unchanged.
-   pending:    Option<FileStamp>,
+   pending: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct WatchedStack {
+   themes_dir: PathBuf,
+   files:      Vec<WatchedFile>,
+   persisted:  bool,
+   generation: u64,
+}
+
+const MAX_IMPORT_BYTES: usize = 1024 * 1024;
+const MAX_THEME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Resolves a local relative `@import` path strictly inside `themes_dir`.
+fn read_local_import(themes_dir: &Path, target: &str) -> Option<String> {
+   let clean = target.trim().trim_start_matches("./");
+   if clean.is_empty()
+      || clean.starts_with('/')
+      || clean.contains(['\\', ':', '\0'])
+      || clean.contains("..")
+   {
+      return None;
+   }
+   let canonical_dir = fs::canonicalize(themes_dir).ok()?;
+   let canonical_file = fs::canonicalize(canonical_dir.join(clean)).ok()?;
+   if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
+      return None;
+   }
+   let meta = fs::metadata(&canonical_file).ok()?;
+   if meta.len() > u64::try_from(MAX_IMPORT_BYTES).unwrap_or(u64::MAX) {
+      return None;
+   }
+   fs::read_to_string(&canonical_file).ok()
+}
+
+fn cache_file_path(themes_dir: &Path, url: &str) -> PathBuf {
+   let hash = crc32fast::hash(url.as_bytes());
+   themes_dir
+      .join(".cache")
+      .join(format!("{hash:08x}-{}.css", url.len()))
+}
+
+fn fetch_https_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+   if !url.starts_with("https://") {
+      return Err("only https:// URLs are supported".to_owned());
+   }
+   let request = phoenix_runtime::fetch::Request {
+      url:              url.to_owned(),
+      method:           "GET".to_owned(),
+      headers:          vec![("User-Agent".to_owned(), "Sunbird".to_owned())],
+      body:             None,
+      follow_redirects: true,
+   };
+   let response = crate::fetch::send(&request).map_err(|err| err.to_string())?;
+   if !(200..300).contains(&response.status) {
+      return Err(format!("HTTP {}", response.status));
+   }
+   if response.body.len() > max_bytes {
+      return Err(format!("response larger than {max_bytes} bytes"));
+   }
+   Ok(response.body)
+}
+
+fn write_cache_file(path: &Path, content: &str) -> std::io::Result<()> {
+   use std::io::Write as _;
+
+   if let Some(parent) = path.parent() {
+      fs::create_dir_all(parent)?;
+   }
+   let stamp = SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+   let tmp = path.with_extension(format!("{}.{stamp}.tmp", std::process::id()));
+   let write_res = (|| -> std::io::Result<()> {
+      let mut handle = fs::File::create(&tmp)?;
+      handle.write_all(content.as_bytes())?;
+      handle.sync_all()?;
+      Ok(())
+   })();
+   if let Err(err) = write_res {
+      let _ = fs::remove_file(&tmp);
+      return Err(err);
+   }
+   if let Err(err) = fs::rename(&tmp, path) {
+      let _ = fs::remove_file(&tmp);
+      return Err(err);
+   }
+   Ok(())
+}
+
+fn resolve_import(
+   themes_dir: &Path,
+   url: &str,
+   allow_network: bool,
+   missing_remote: &mut bool,
+) -> Option<String> {
+   let trimmed = url.trim();
+   if !trimmed.contains("://") {
+      return read_local_import(themes_dir, trimmed);
+   }
+   if !trimmed.starts_with("https://") {
+      return None;
+   }
+   let cache_path = cache_file_path(themes_dir, trimmed);
+   if let Ok(cached) = fs::read_to_string(&cache_path)
+      && cached.len() <= MAX_IMPORT_BYTES
+   {
+      return Some(cached);
+   }
+   if !allow_network {
+      *missing_remote = true;
+      return None;
+   }
+   match fetch_https_bytes(trimmed, MAX_IMPORT_BYTES) {
+      Ok(bytes) => {
+         let Ok(text) = String::from_utf8(bytes) else {
+            return None;
+         };
+         let _ = write_cache_file(&cache_path, &text);
+         Some(text)
+      },
+      Err(err) => {
+         log::warn!("mana theme: @import fetch failed for {trimmed}: {err}");
+         None
+      },
+   }
 }
 
 /// Reads metadata for a theme file strictly contained within `themes_dir`
@@ -481,6 +609,7 @@ fn file_stamp(themes_dir: &Path, file: &str) -> Option<FileStamp> {
 fn read_theme_file_stamped(
    themes_dir: &Path,
    file: &str,
+   allow_network: bool,
 ) -> Result<(ThemeSpec, Option<FileStamp>), String> {
    let stamp = file_stamp(themes_dir, file);
    let raw = read_contained_theme(themes_dir, file)?;
@@ -490,8 +619,46 @@ fn read_theme_file_stamped(
    if raw.trim().is_empty() {
       return Err(format!("theme {file} is empty"));
    }
-   let spec = ThemeSpec::parse_file(file, &raw)?;
+   let mut missing = false;
+   let spec = ThemeSpec::parse_file_with_imports(file, &raw, |url| {
+      resolve_import(themes_dir, url, allow_network, &mut missing)
+   })?;
    Ok((spec, stamp))
+}
+
+fn load_stack_stamped(
+   themes_dir: &Path,
+   config: &ThemeConfig,
+   allow_network: bool,
+) -> Result<(Option<ThemeSpec>, Vec<WatchedFile>, bool), String> {
+   let files = config.enabled_themes();
+   let mut stamps = Vec::with_capacity(files.len());
+   let mut combined: Option<ThemeSpec> = None;
+   let mut missing_remote = false;
+   for file in &files {
+      let (spec, stamp) = read_theme_file_stamped(themes_dir, file, allow_network)?;
+      stamps.push(WatchedFile {
+         file: file.clone(),
+         stamp,
+         pending: None,
+      });
+      combined = Some(match combined {
+         Some(acc) => acc.merge(&spec),
+         None => spec,
+      });
+   }
+   let quick = (!config.quick_css.trim().is_empty()).then(|| {
+      ThemeSpec::parse_css_with_imports(&config.quick_css, |url| {
+         resolve_import(themes_dir, url, allow_network, &mut missing_remote)
+      })
+   });
+   let merged = match (combined, quick) {
+      (Some(base), Some(quick)) => Some(base.merge(&quick)),
+      (Some(base), None) => Some(base),
+      (None, Some(quick)) => Some(quick),
+      (None, None) => None,
+   };
+   Ok((merged.filter(ThemeSpec::is_active), stamps, missing_remote))
 }
 
 fn commit_generation(state: &mut ThemeState) -> u64 {
@@ -502,7 +669,7 @@ fn commit_generation(state: &mut ThemeState) -> u64 {
 
 /// Publishes a watch update for `gen_id`, refusing any stale commit older than
 /// the slot's current generation.
-fn publish_watch(gen_id: u64, next: Option<WatchedTheme>) {
+fn publish_watch(gen_id: u64, next: Option<WatchedStack>) {
    let (lock, cvar) = &*WATCH_STATE;
    let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
    if gen_id < slot.generation {
@@ -535,17 +702,43 @@ impl Drop for WatcherExitGuard {
 /// Runs one metadata check for `watched`. A changed file applies only once
 /// its `mtime` and length held for a whole poll interval, so a save still
 /// being written is never read.
-fn poll_watched_once(watched: &WatchedTheme) {
-   let current = file_stamp(&watched.themes_dir, &watched.file);
-   if current.is_none() || current == watched.stamp {
+fn poll_watched_once(watched: &WatchedStack) {
+   let mut any_changed = false;
+   let mut should_reload = false;
+   let mut next_stamps = Vec::with_capacity(watched.files.len());
+   for wf in &watched.files {
+      let current = file_stamp(&watched.themes_dir, &wf.file);
+      if current.is_some() && current != wf.stamp {
+         any_changed = true;
+         if current == wf.pending {
+            should_reload = true;
+         }
+         next_stamps.push((wf.file.clone(), current));
+      } else {
+         next_stamps.push((wf.file.clone(), None));
+      }
+   }
+   if !any_changed {
       return;
    }
-   let applied = if current == watched.pending {
+   let applied = if should_reload {
       match reload_watched(watched) {
-         Ok((_, stamp)) => Some(stamp),
+         Ok((_, stamps)) => Some(stamps),
          Err(err) => {
-            log::warn!("mana theme: hot-reload skipped for {}: {err}", watched.file);
-            Some(current)
+            log::warn!("mana theme: hot-reload skipped: {err}");
+            Some(
+               watched
+                  .files
+                  .iter()
+                  .map(|wf| {
+                     WatchedFile {
+                        file:    wf.file.clone(),
+                        stamp:   file_stamp(&watched.themes_dir, &wf.file).or(wf.stamp),
+                        pending: None,
+                     }
+                  })
+                  .collect(),
+            )
          },
       }
    } else {
@@ -558,12 +751,14 @@ fn poll_watched_once(watched: &WatchedTheme) {
       .as_mut()
       .filter(|active| active.generation == watched.generation)
    {
-      match applied {
-         Some(stamp) => {
-            active.stamp = stamp;
-            active.pending = None;
-         },
-         None => active.pending = current,
+      if let Some(stamps) = applied {
+         active.files = stamps;
+      } else {
+         for (wf, (_, pending)) in active.files.iter_mut().zip(next_stamps) {
+            if pending.is_some() {
+               wf.pending = pending;
+            }
+         }
       }
    }
    drop(slot);
@@ -591,105 +786,122 @@ fn watch_loop() {
    }
 }
 
-fn reload_watched(watched: &WatchedTheme) -> Result<(bool, Option<FileStamp>), String> {
-   let (parsed, stamp) = read_theme_file_stamped(&watched.themes_dir, &watched.file)?;
-   let combined = if watched.persisted {
-      let quick_css = STATE
+fn reload_watched(watched: &WatchedStack) -> Result<(bool, Vec<WatchedFile>), String> {
+   let cfg = if watched.persisted {
+      STATE
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .config
-         .quick_css
-         .clone();
-      if quick_css.trim().is_empty() {
-         parsed
-      } else {
-         parsed.merge(&ThemeSpec::parse_css(&quick_css))
-      }
+         .clone()
    } else {
-      parsed
+      ThemeConfig {
+         active:    watched.files.last().map(|wf| wf.file.clone()),
+         enabled:   watched.files.iter().map(|wf| wf.file.clone()).collect(),
+         quick_css: String::new(),
+      }
    };
-   let cached = CachedSpec::from_spec(&combined);
+   let (combined, stamps, _) = load_stack_stamped(&watched.themes_dir, &cfg, true)?;
+   let cached = combined.as_ref().and_then(CachedSpec::from_spec);
    let active = cached.is_some();
    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
    if state.generation != watched.generation
       || WATCH_GEN.load(Ordering::Acquire) != watched.generation
    {
-      return Ok((false, stamp));
+      return Ok((false, stamps));
    }
-   sync_radius_scale_for_state(&state, cached.as_ref());
+   sync_controls_for_state(&state, cached.as_ref());
    state.active_spec = cached;
    drop(state);
    request_apply();
-   Ok((active, stamp))
+   Ok((active, stamps))
 }
 
 fn make_watch(
    themes_dir: PathBuf,
-   file: &str,
+   files: Vec<WatchedFile>,
    persisted: bool,
    generation: u64,
-   stamp: Option<FileStamp>,
-) -> Option<WatchedTheme> {
-   valid_theme_file(file).then(|| {
-      WatchedTheme {
-         themes_dir,
-         file: file.to_owned(),
-         persisted,
-         generation,
-         stamp,
-         pending: None,
-      }
+) -> Option<WatchedStack> {
+   (!files.is_empty()).then_some(WatchedStack {
+      themes_dir,
+      files,
+      persisted,
+      generation,
    })
 }
 
-/// Loads `<home>/themes.json` and the active theme file on boot so themes
+fn collect_initial_stamps(themes_dir: &Path, config: &ThemeConfig) -> Vec<WatchedFile> {
+   config
+      .enabled_themes()
+      .into_iter()
+      .filter(|file| valid_theme_file(file))
+      .map(|file| {
+         let stamp = file_stamp(themes_dir, &file);
+         WatchedFile {
+            file,
+            stamp,
+            pending: None,
+         }
+      })
+      .collect()
+}
+
+/// Loads `<home>/themes.json` and the active theme stack on boot so themes
 /// apply on frame 1 when Discord initializes `ManaTheme`.
 pub fn load_persisted(home: &Path) {
    let config_path = home.join("themes.json");
    let themes_dir = home.join("themes");
    let config = load_config(&config_path);
-   let initial_stamp = config
-      .active
-      .as_deref()
-      .and_then(|file| file_stamp(&themes_dir, file));
-   let loaded = load_active_spec(&themes_dir, &config);
-   let cached = loaded.as_ref().and_then(CachedSpec::from_spec);
-   if loaded.is_some() && cached.is_none() {
+   let initial_stamps = collect_initial_stamps(&themes_dir, &config);
+   let mut missing_remote = false;
+   let loaded = load_active_stack_with_imports(&themes_dir, &config, |url| {
+      resolve_import(&themes_dir, url, false, &mut missing_remote)
+   });
+   let cached = loaded
+      .as_ref()
+      .filter(|spec| spec.is_active())
+      .and_then(CachedSpec::from_spec);
+   if loaded.as_ref().is_some_and(ThemeSpec::is_active) && cached.is_none() {
       log::warn!(
-         "mana theme: saved theme {:?} sets no supported theme tokens, ignoring",
-         config.active
+         "mana theme: saved themes {:?} set no supported theme tokens, ignoring",
+         config.enabled_themes()
       );
    }
-   let active_file = config.active.clone();
    let (gen_id, should_flush) = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let gen_id = commit_generation(&mut state);
       state.home = Some(home.to_owned());
       state.config = config;
       state.ephemeral_active = false;
-      sync_radius_scale_for_state(&state, cached.as_ref());
+      sync_controls_for_state(&state, cached.as_ref());
       state.active_spec = cached;
       (gen_id, state.base.is_some())
    };
-   let watch = active_file
-      .as_deref()
-      .and_then(|file| make_watch(themes_dir, file, true, gen_id, initial_stamp));
+   let watch = make_watch(themes_dir, initial_stamps, true, gen_id);
    publish_watch(gen_id, watch);
    if should_flush {
       request_apply();
+   }
+   if missing_remote {
+      let _ = std::thread::Builder::new()
+         .name("sunbird-theme-imports".to_owned())
+         .spawn(move || {
+            let _ = reload_active();
+         });
    }
 }
 
 /// Applies raw `.theme.css` text live without changing persisted `themes.json`
 /// (used by `phoenix.themes.setCss`).
 pub fn set_css(css: &str) -> bool {
-   let cached = CachedSpec::from_spec(&ThemeSpec::parse_css(css));
+   let parsed = ThemeSpec::parse_css(css);
+   let cached = CachedSpec::from_spec(&parsed);
    let active = cached.is_some();
    let gen_id = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let gen_id = commit_generation(&mut state);
       state.ephemeral_active = true;
-      sync_radius_scale_for_state(&state, cached.as_ref());
+      sync_controls_for_state(&state, cached.as_ref());
       state.active_spec = cached;
       gen_id
    };
@@ -698,46 +910,109 @@ pub fn set_css(css: &str) -> bool {
    active
 }
 
-/// Applies a theme file from `themes_dir` and saves it as the active theme in
-/// `themes.json`, so [`load_persisted`] brings it back at startup (used by JS
-/// `phoenix.themes.apply`).
-pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
-   let (parsed, stamp) = read_theme_file_stamped(themes_dir, file)?;
-   if !parsed.is_active() {
-      return Err(format!("theme {file} sets no supported tokens"));
-   }
-   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-   let combined = if state.config.quick_css.trim().is_empty() {
-      parsed
-   } else {
-      parsed.merge(&ThemeSpec::parse_css(&state.config.quick_css))
+fn commit_persisted_config(
+   themes_dir: &Path,
+   next_cfg: ThemeConfig,
+   cached: Option<CachedSpec>,
+   stamps: Vec<WatchedFile>,
+) -> Result<(), String> {
+   let save = {
+      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      let gen_id = commit_generation(&mut state);
+      state.ephemeral_active = false;
+      state.config = next_cfg;
+      sync_controls_for_state(&state, cached.as_ref());
+      state.active_spec = cached;
+      let save = state
+         .home
+         .as_ref()
+         .map(|home| (home.join("themes.json"), state.config.clone()));
+      drop(state);
+      let watch = make_watch(themes_dir.to_owned(), stamps, true, gen_id);
+      publish_watch(gen_id, watch);
+      save
    };
-   let cached = CachedSpec::from_spec(&combined);
-   let gen_id = commit_generation(&mut state);
-   state.ephemeral_active = false;
-   state.config.active = Some(file.to_owned());
-   sync_radius_scale_for_state(&state, cached.as_ref());
-   state.active_spec = cached;
-   let save = state
-      .home
-      .as_ref()
-      .map(|home| (home.join("themes.json"), state.config.clone()));
-   drop(state);
-   let watch = make_watch(themes_dir.to_owned(), file, true, gen_id, stamp);
-   publish_watch(gen_id, watch);
    request_apply();
    if let Some((path, config)) = save {
       save_config(&path, &config).map_err(|err| format!("saving themes.json: {err}"))?;
    }
+   Ok(())
+}
+
+/// Applies a single theme file from `themes_dir` and saves it as the active
+/// theme in `themes.json` (used by JS `phoenix.themes.apply`).
+pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
+   let (parsed, _) = read_theme_file_stamped(themes_dir, file, true)?;
+   if !parsed.is_active() {
+      return Err(format!("theme {file} sets no supported tokens"));
+   }
+   let mut next_cfg = STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .clone();
+   next_cfg.set_single_active(Some(file.to_owned()));
+   let (combined, stamps, _) = load_stack_stamped(themes_dir, &next_cfg, true)?;
+   let cached = combined.as_ref().and_then(CachedSpec::from_spec);
+   commit_persisted_config(themes_dir, next_cfg, cached, stamps)?;
    Ok(true)
 }
 
-/// Drops the saved active theme from `themes.json`, keeping quick CSS, so a
+/// Enables or disables `file` inside the multi-theme stack, persisting to
+/// `themes.json` and applying immediately.
+pub fn toggle_file(themes_dir: &Path, file: &str, on: bool) -> Result<bool, String> {
+   if on {
+      let _ = read_theme_file_stamped(themes_dir, file, true)?;
+   }
+   let mut next_cfg = STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .clone();
+   let _ = next_cfg.set_enabled(file, on);
+   let (combined, stamps, _) = load_stack_stamped(themes_dir, &next_cfg, true)?;
+   let cached = combined.as_ref().and_then(CachedSpec::from_spec);
+   let active = cached.is_some();
+   commit_persisted_config(themes_dir, next_cfg, cached, stamps)?;
+   Ok(active)
+}
+
+/// Moves `file` within the enabled stack (`-1` earlier, `+1` later/higher
+/// priority) and applies immediately.
+pub fn move_file(themes_dir: &Path, file: &str, delta: isize) -> Result<(), String> {
+   let mut next_cfg = STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .clone();
+   if !next_cfg.move_theme(file, delta) {
+      return Ok(());
+   }
+   let (combined, stamps, _) = load_stack_stamped(themes_dir, &next_cfg, true)?;
+   let cached = combined.as_ref().and_then(CachedSpec::from_spec);
+   commit_persisted_config(themes_dir, next_cfg, cached, stamps)
+}
+
+/// Disables all themes in `themes.json`, keeping `quick_css`.
+pub fn disable_all(themes_dir: &Path) -> Result<(), String> {
+   let mut next_cfg = STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .clone();
+   next_cfg.set_single_active(None);
+   let (combined, stamps, _) = load_stack_stamped(themes_dir, &next_cfg, true)?;
+   let cached = combined.as_ref().and_then(CachedSpec::from_spec);
+   commit_persisted_config(themes_dir, next_cfg, cached, stamps)
+}
+
+/// Drops all saved active themes from `themes.json`, keeping quick CSS, so a
 /// theme a plugin replaced or cleared stays off at the next startup.
 pub fn forget_saved() {
    let save = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      let had = state.config.active.take().is_some();
+      let had = state.config.active.is_some() || !state.config.enabled.is_empty();
+      state.config.set_single_active(None);
       state
          .home
          .as_ref()
@@ -758,32 +1033,36 @@ pub fn restore_persisted() {
       let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       (state.home.clone(), state.config.clone())
    };
-   let initial_stamp = home
+   let initial_stamps = home
       .as_ref()
-      .zip(cfg.active.as_deref())
-      .and_then(|(h, file)| file_stamp(&h.join("themes"), file));
+      .map_or_else(Vec::new, |h| collect_initial_stamps(&h.join("themes"), &cfg));
    let cached = home
       .as_ref()
-      .and_then(|h| load_active_spec(&h.join("themes"), &cfg))
+      .and_then(|h| {
+         let dir = h.join("themes");
+         let mut missing = false;
+         load_active_spec_with_imports(&dir, &cfg, |url| {
+            resolve_import(&dir, url, false, &mut missing)
+         })
+      })
       .and_then(|s| CachedSpec::from_spec(&s));
    let gen_id = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let gen_id = commit_generation(&mut state);
       state.ephemeral_active = false;
-      sync_radius_scale_for_state(&state, cached.as_ref());
+      sync_controls_for_state(&state, cached.as_ref());
       state.active_spec = cached;
       gen_id
    };
    let watch = home
       .as_ref()
-      .zip(cfg.active.as_deref())
-      .and_then(|(h, file)| make_watch(h.join("themes"), file, true, gen_id, initial_stamp));
+      .and_then(|h| make_watch(h.join("themes"), initial_stamps, true, gen_id));
    publish_watch(gen_id, watch);
    request_apply();
 }
 
 /// Updates persisted `quick_css` in `themes.json` and re-applies it layered on
-/// top of any active persisted theme. Leaves an active ephemeral JS override
+/// top of any active persisted themes. Leaves an active ephemeral JS override
 /// untouched on screen while still persisting `quick_css`.
 pub fn set_quick_css(css: &str) -> Result<(), String> {
    for _ in 0..3 {
@@ -796,14 +1075,17 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
       };
       css.clone_into(&mut cfg.quick_css);
       let themes_dir = home.join("themes");
-      let initial_stamp = cfg
-         .active
-         .as_deref()
-         .and_then(|file| file_stamp(&themes_dir, file));
-      let cached = load_active_spec(&themes_dir, &cfg).and_then(|s| CachedSpec::from_spec(&s));
+      let initial_stamps = collect_initial_stamps(&themes_dir, &cfg);
+      let mut missing = false;
+      let cached = load_active_spec_with_imports(&themes_dir, &cfg, |url| {
+         resolve_import(&themes_dir, url, true, &mut missing)
+      })
+      .and_then(|s| CachedSpec::from_spec(&s));
 
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      if state.home.as_deref() != Some(home.as_path()) || state.config.active != cfg.active {
+      if state.home.as_deref() != Some(home.as_path())
+         || state.config.enabled_themes() != cfg.enabled_themes()
+      {
          continue;
       }
       css.clone_into(&mut state.config.quick_css);
@@ -812,12 +1094,9 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          None
       } else {
          let gen_id = commit_generation(&mut state);
-         sync_radius_scale_for_state(&state, cached.as_ref());
+         sync_controls_for_state(&state, cached.as_ref());
          state.active_spec = cached;
-         let watch = cfg
-            .active
-            .as_deref()
-            .and_then(|file| make_watch(themes_dir, file, true, gen_id, initial_stamp));
+         let watch = make_watch(themes_dir, initial_stamps, true, gen_id);
          Some((gen_id, watch))
       };
       drop(state);
@@ -846,11 +1125,11 @@ pub fn quick_css() -> String {
       .clone()
 }
 
-/// Immediately reloads the currently watched theme file from disk.
+/// Immediately reloads all currently watched theme files from disk.
 ///
 /// Used by `POST /themes/reload` and `phoenix.themes.reload()`. Returns
 /// `Ok(None)` without disturbing an inline `setCss` override when no file is
-/// watched, or `Ok(Some(active))` when a watched file was reloaded.
+/// watched, or `Ok(Some(active))` when watched files were reloaded.
 pub fn reload_active() -> Result<Option<bool>, String> {
    let watched = WATCH_STATE
       .0
@@ -861,7 +1140,7 @@ pub fn reload_active() -> Result<Option<bool>, String> {
    let Some(watched) = watched else {
       return Ok(None);
    };
-   let (active, stamp) = reload_watched(&watched)?;
+   let (active, stamps) = reload_watched(&watched)?;
    let mut slot = WATCH_STATE
       .0
       .lock()
@@ -869,11 +1148,114 @@ pub fn reload_active() -> Result<Option<bool>, String> {
    if let Some(w) = slot.watched.as_mut()
       && w.generation == watched.generation
    {
-      w.stamp = stamp;
-      w.pending = None;
+      w.files = stamps;
    }
    drop(slot);
    Ok(Some(active))
+}
+
+/// Reads the raw source of a validated theme file inside `themes_dir`.
+pub fn read_theme_source(themes_dir: &Path, file: &str) -> Result<String, String> {
+   read_contained_theme(themes_dir, file)
+}
+
+/// Validates, writes, and hot-reloads an edited theme file inside `themes_dir`.
+pub fn save_theme_source(themes_dir: &Path, file: &str, content: &str) -> Result<(), String> {
+   if !valid_theme_file(file) {
+      return Err(format!("invalid theme file {file}"));
+   }
+   if content.trim().is_empty() {
+      return Err("theme content cannot be empty".to_owned());
+   }
+   let _ = ThemeSpec::parse_file(file, content)?;
+   write_contained_theme(themes_dir, file, content)?;
+   if is_enabled(file) {
+      let _ = reload_active()?;
+   }
+   Ok(())
+}
+
+/// Disables and deletes a theme file inside `themes_dir`.
+pub fn delete_theme(themes_dir: &Path, file: &str) -> Result<(), String> {
+   if is_enabled(file) {
+      let _ = toggle_file(themes_dir, file, false);
+   }
+   delete_contained_theme(themes_dir, file)
+}
+
+/// Validates and installs raw theme file bytes into `themes_dir` and enables it.
+pub fn install_theme_bytes(
+   themes_dir: &Path,
+   file_name: &str,
+   bytes: &[u8],
+) -> Result<String, String> {
+   if bytes.len() > MAX_THEME_BYTES {
+      return Err(format!("theme file larger than {MAX_THEME_BYTES} bytes"));
+   }
+   let text = std::str::from_utf8(bytes).map_err(|_| "theme file is not valid UTF-8".to_owned())?;
+   if text.trim().is_empty() {
+      return Err("theme file is empty".to_owned());
+   }
+   let tentative = sanitize_theme_filename(file_name)
+      .ok_or_else(|| format!("unsupported theme filename {file_name}"))?;
+   let spec = ThemeSpec::parse_file(&tentative, text)?;
+   let dest_file = if !spec.meta.name.is_empty() && tentative == "theme.theme.css" {
+      sanitize_theme_filename(&spec.meta.name).unwrap_or(tentative)
+   } else {
+      tentative
+   };
+   write_contained_theme(themes_dir, &dest_file, text)?;
+   let _ = toggle_file(themes_dir, &dest_file, true)?;
+   Ok(dest_file)
+}
+
+/// Normalizes a `BetterDiscord` theme URL (converting GitHub `/blob/` or `/raw/`
+/// page URLs into `raw.githubusercontent.com` URLs).
+#[must_use]
+pub fn normalize_theme_url(raw_url: &str) -> Option<String> {
+   let trimmed = raw_url.trim();
+   if !trimmed.starts_with("https://") {
+      return None;
+   }
+   let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+   if let Some(rest) = without_query.strip_prefix("https://github.com/") {
+      let segments: Vec<&str> = rest.split('/').collect();
+      if segments.len() >= 5 && matches!(segments[2], "blob" | "raw") {
+         return Some(format!(
+            "https://raw.githubusercontent.com/{}/{}/{}",
+            segments[0],
+            segments[1],
+            segments[3..].join("/")
+         ));
+      }
+   }
+   Some(trimmed.to_owned())
+}
+
+/// Downloads a `.theme.css` or `.theme.json` from an `https://` URL, saves it
+/// to `themes_dir`, and enables it.
+pub fn install_theme_url(themes_dir: &Path, raw_url: &str) -> Result<String, String> {
+   let url = normalize_theme_url(raw_url)
+      .ok_or_else(|| "URL must start with https://".to_owned())?;
+   let bytes = fetch_https_bytes(&url, MAX_THEME_BYTES)?;
+   let text = std::str::from_utf8(&bytes).map_err(|_| "response is not valid UTF-8".to_owned())?;
+   let leaf = url
+      .split(['/', '?'])
+      .rfind(|seg| !seg.is_empty() && !seg.contains('='))
+      .unwrap_or("theme.theme.css");
+   let parsed_name = ThemeSpec::parse_css(text).meta.name;
+   let name_hint = sanitize_theme_filename(leaf)
+      .or_else(|| sanitize_theme_filename(&parsed_name))
+      .unwrap_or_else(|| "theme.theme.css".to_owned());
+   install_theme_bytes(themes_dir, &name_hint, &bytes)
+}
+
+/// Removes cached remote `@import` stylesheets from `<themes_dir>/.cache`.
+pub fn clear_import_cache(themes_dir: &Path) {
+   let cache = themes_dir.join(".cache");
+   if cache.is_dir() {
+      let _ = fs::remove_dir_all(cache);
+   }
 }
 
 fn sync_radius_scale(scale: Option<f32>) -> u32 {
@@ -884,13 +1266,43 @@ fn sync_radius_scale(scale: Option<f32>) -> u32 {
    bits
 }
 
-fn sync_radius_scale_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
+fn sync_theme_fonts(cached: Option<&CachedSpec>, base_mode: ThemeMode) {
+   let (main, code) = cached.map_or((None, None), |c| {
+      let pal = c.for_mode(base_mode);
+      (pal.font_primary.as_deref(), pal.font_code.as_deref())
+   });
+   if main.is_some() || code.is_some() {
+      if crate::gpui_font::is_supported() && !crate::looks::has_font_owner() {
+         crate::gpui_font::set(main.unwrap_or(""), code.unwrap_or(""));
+         THEME_FONTS_ACTIVE.store(true, Ordering::Release);
+      }
+   } else if THEME_FONTS_ACTIVE.swap(false, Ordering::AcqRel)
+      && crate::gpui_font::is_supported()
+      && !crate::looks::has_font_owner()
+   {
+      crate::gpui_font::clear();
+   }
+}
+
+fn sync_controls_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
    let base_mode = state
       .base
       .as_ref()
       .map_or(state.active_mode, |base| base.base_mode);
    let scale = cached.and_then(|c| c.for_mode(base_mode).radius_scale);
    let _ = sync_radius_scale(scale);
+   sync_theme_fonts(cached, base_mode);
+}
+
+/// Re-applies active theme font overrides after an explicit font plugin
+/// releases its override.
+pub fn reapply_fonts() {
+   let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   let base_mode = state
+      .base
+      .as_ref()
+      .map_or(state.active_mode, |base| base.base_mode);
+   sync_theme_fonts(state.active_spec.as_ref(), base_mode);
 }
 
 /// Lock-free active `--radius-scale` multiplier, or `None` when unset.
@@ -1041,6 +1453,26 @@ pub fn active_file() -> Option<String> {
       .clone()
 }
 
+/// Enabled theme filenames in stack order (bottom to top) from `themes.json`.
+#[must_use]
+pub fn enabled_files() -> Vec<String> {
+   STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .enabled_themes()
+}
+
+/// Returns whether `file` is currently enabled in `themes.json`.
+#[must_use]
+pub fn is_enabled(file: &str) -> bool {
+   STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .is_enabled(file)
+}
+
 /// Reads a single live semantic token color by its Mana name (e.g.
 /// `"background-base-low"`).
 #[must_use]
@@ -1152,6 +1584,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       let base_mode = base.base_mode;
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, base, state.active_spec.as_ref());
+      sync_theme_fonts(state.active_spec.as_ref(), base_mode);
       let radius_bits = sync_radius_scale(radius);
       let radius_changed = radius_bits != state.flushed_radius_bits;
       // Avoid replacing an unmodified theme on a no-op clear or a theme whose
@@ -1349,6 +1782,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, base, state.active_spec.as_ref());
       sync_radius_scale(radius);
+      sync_theme_fonts(state.active_spec.as_ref(), base_mode);
       let patched = if hits > 0 {
          Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
       } else if own_ptr {
@@ -1605,15 +2039,25 @@ mod tests {
       WATCH_STATE,
       apply_file,
       commit_generation,
+      delete_theme,
+      disable_all,
+      enabled_files,
+      install_theme_bytes,
+      is_enabled,
       load_persisted,
+      move_file,
+      normalize_theme_url,
       poll_watched_once,
       publish_watch,
       quick_css,
       radius_scale,
+      read_theme_source,
       reload_active,
+      save_theme_source,
       set_css,
       set_quick_css,
       sync_radius_scale,
+      toggle_file,
    };
 
    static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1744,6 +2188,7 @@ mod tests {
          &tmp.join("themes.json"),
          &ThemeConfig {
             active:    Some("base.theme.css".to_owned()),
+            enabled:   Vec::new(),
             quick_css: String::new(),
          },
       )
@@ -1770,6 +2215,71 @@ mod tests {
          ":root { --radius-scale: 2.0; }"
       );
 
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn multi_theme_stack_toggle_reorder_and_lifecycle() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-stack-test-{}", std::process::id()));
+      let themes_dir = tmp.join("themes");
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(&themes_dir).expect("create temp themes dir");
+
+      {
+         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         state.home = Some(tmp.clone());
+      }
+
+      let a = install_theme_bytes(
+         &themes_dir,
+         "first.css",
+         b"/* @name First */\n:root { --radius-scale: 1.2; }",
+      )
+      .expect("install first");
+      let b = install_theme_bytes(
+         &themes_dir,
+         "second.theme.css",
+         b"/* @name Second */\n:root { --radius-scale: 1.6; }",
+      )
+      .expect("install second");
+
+      assert_eq!(a, "first.theme.css");
+      assert_eq!(b, "second.theme.css");
+      assert!(is_enabled(&a));
+      assert!(is_enabled(&b));
+      assert_eq!(enabled_files(), vec![a.clone(), b.clone()]);
+      assert_eq!(radius_scale(), Some(1.6));
+
+      move_file(&themes_dir, &a, 1).expect("move first to top");
+      assert_eq!(enabled_files(), vec![b.clone(), a.clone()]);
+      assert_eq!(radius_scale(), Some(1.2));
+
+      save_theme_source(
+         &themes_dir,
+         &a,
+         "/* @name First */\n:root { --radius-scale: 1.45; }",
+      )
+      .expect("save edited");
+      assert_eq!(radius_scale(), Some(1.45));
+      assert!(read_theme_source(&themes_dir, &a).expect("read").contains("1.45"));
+
+      delete_theme(&themes_dir, &a).expect("delete first");
+      assert!(!is_enabled(&a));
+      assert_eq!(radius_scale(), Some(1.6));
+
+      disable_all(&themes_dir).expect("disable all");
+      assert_eq!(enabled_files(), Vec::<String>::new());
+      assert_eq!(radius_scale(), None);
+
+      assert_eq!(
+         normalize_theme_url("https://github.com/refact0r/midnight-discord/blob/master/themes/midnight.theme.css"),
+         Some("https://raw.githubusercontent.com/refact0r/midnight-discord/master/themes/midnight.theme.css".to_owned())
+      );
+
+      let _ = toggle_file(&themes_dir, &b, false);
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);
    }

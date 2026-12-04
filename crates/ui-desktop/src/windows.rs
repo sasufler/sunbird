@@ -795,14 +795,12 @@ fn shell_execute(target: &str) -> Result<(), Error> {
    Ok(())
 }
 
-/// Opens the native Windows file picker filtered to `.js` plugin bundles.
-fn pick_js_path() -> Option<PathBuf> {
+/// Opens the native Windows file picker with a UTF-16 filter and dialog title.
+fn pick_file_path(filter_spec: &str, dialog_title: &str, default_ext: &str) -> Option<PathBuf> {
    let mut file_buf = vec![0u16; 32_768];
-   let filter: Vec<u16> = "JavaScript Plugins (*.js)\0*.js\0All Files (*.*)\0*.*\0\0"
-      .encode_utf16()
-      .collect();
-   let title = wide("Install Sunbird Plugin (.js)");
-   let def_ext = wide("js");
+   let filter: Vec<u16> = filter_spec.encode_utf16().collect();
+   let title = wide(dialog_title);
+   let def_ext = wide(default_ext);
    #[expect(
       clippy::cast_possible_truncation,
       reason = "OPENFILENAMEW is 152 bytes"
@@ -842,6 +840,24 @@ fn pick_js_path() -> Option<PathBuf> {
       .position(|&c| c == 0)
       .unwrap_or(file_buf.len());
    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
+}
+
+/// Opens the native Windows file picker filtered to `.js` plugin bundles.
+fn pick_js_path() -> Option<PathBuf> {
+   pick_file_path(
+      "JavaScript Plugins (*.js)\0*.js\0All Files (*.*)\0*.*\0\0",
+      "Install Sunbird Plugin (.js)",
+      "js",
+   )
+}
+
+/// Opens the native Windows file picker filtered to `.theme.css` / `.theme.json`.
+fn pick_theme_path() -> Option<PathBuf> {
+   pick_file_path(
+      "Discord Themes (*.theme.css;*.theme.json;*.css)\0*.theme.css;*.theme.json;*.css\0All Files (*.*)\0*.*\0\0",
+      "Install Sunbird Theme (.theme.css / .theme.json)",
+      "css",
+   )
 }
 
 /// `MB_SETFOREGROUND | MB_TOPMOST`, so a box opened from a worker thread
@@ -1159,6 +1175,10 @@ impl DesktopHost for Host {
 
    fn pick_js_path() -> Option<PathBuf> {
       pick_js_path()
+   }
+
+   fn pick_theme_path() -> Option<PathBuf> {
+      pick_theme_path()
    }
 
    fn notify(title: &str, body: &str) {

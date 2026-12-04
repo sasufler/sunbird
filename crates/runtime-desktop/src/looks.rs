@@ -85,9 +85,17 @@ pub fn set_fonts(owner: Owner, main: &str, mono: &str) {
    *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(owner);
 }
 
+pub fn has_font_owner() -> bool {
+   FONTS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .is_some()
+}
+
 pub fn clear_fonts() {
    *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = None;
    gpui_font::clear();
+   mana_theme::reapply_fonts();
 }
 
 /// Brings back Discord's theme and fonts where `owner` set them last.

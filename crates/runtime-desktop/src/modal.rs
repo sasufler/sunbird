@@ -279,8 +279,15 @@ pub struct ChoiceOption {
 }
 
 #[derive(Clone)]
+enum EditorTarget {
+   Plugin(String),
+   ThemeFile(String),
+   QuickCss,
+}
+
+#[derive(Clone)]
 struct CodeEditorModal {
-   plugin:       String,
+   target:       EditorTarget,
    pending_init: Option<String>,
    status:       FieldStatus,
    /// Where the last save stopped, drawn under the status.
@@ -377,6 +384,7 @@ pub struct Prompt {
 #[derive(Clone)]
 enum FieldTarget {
    Install,
+   InstallTheme,
    Setting(SettingField),
    Prompt(Prompt),
 }
@@ -814,7 +822,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
       ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
       ActiveModal::CodeEditor(ed) => {
          Snapshot::CodeEditor(CodeEditorModal {
-            plugin:       ed.plugin.clone(),
+            target:       ed.target.clone(),
             pending_init: if take_init {
                ed.pending_init.take()
             } else {
@@ -1128,7 +1136,7 @@ enum ModalAction {
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    /// A native `Select`'s options, picked by index.
    Select(Vec<OnPress>),
-   SaveCode(String),
+   SaveCode(EditorTarget),
    CopyCode,
    TogglePreview,
    SubmitInstallUrl,
@@ -1502,72 +1510,114 @@ unsafe extern "C" fn modal_button_callback(
          ModalAction::CopyCode => {
             if let Some(code) = read_field(app, FieldSlot::Code) {
                match phoenix_ui_desktop::copy(&code) {
-                  Ok(()) => phoenix_ui_desktop::toast("Copied plugin source"),
+                  Ok(()) => phoenix_ui_desktop::toast("Copied source"),
                   Err(err) => phoenix_ui_desktop::toast(&format!("Copy failed: {err}")),
                }
             }
          },
-         ModalAction::SaveCode(plugin) => {
-            let Some(code) = read_field(app, FieldSlot::Code) else {
-               set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
-               return;
-            };
-            save_code(&plugin, &code);
-         },
+         ModalAction::SaveCode(target) => save_editor_target(app, target),
          ModalAction::TogglePreview => toggle_preview(app),
-         ModalAction::SubmitInstallUrl => {
-            let target = match active_modal().active.as_ref() {
-               Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
-               _ => return,
-            };
-            match target {
-               FieldTarget::Install => {},
-               FieldTarget::Setting(field) => {
-                  save_setting(app, &field);
-                  return;
-               },
-               FieldTarget::Prompt(prompt) => {
-                  let Some(raw) = read_field(app, FieldSlot::Url) else {
-                     set_install_status(FieldStatus::Failed(
-                        "Could not read the text field".to_owned(),
-                     ));
-                     return;
-                  };
-                  let text = raw.trim().to_owned();
-                  if text.is_empty() {
-                     return;
-                  }
-                  close_active();
-                  std::thread::spawn(move || (prompt.on_submit)(text));
-                  return;
-               },
-            }
-            let Some(raw) = read_field(app, FieldSlot::Url) else {
-               set_install_status(FieldStatus::Failed("Could not read URL field".to_owned()));
-               return;
-            };
-            let url = raw.trim().to_owned();
-            if url.is_empty() {
-               set_install_status(FieldStatus::Failed(
-                  "Enter an https:// link to a plugin .js file".to_owned(),
-               ));
-               return;
-            }
-            set_install_status(FieldStatus::Working(
-               "Downloading and installing plugin...".to_owned(),
+         ModalAction::SubmitInstallUrl => submit_install_url(app),
+      }
+   });
+}
+
+fn save_editor_target(app: *mut c_void, target: EditorTarget) {
+   let Some(code) = read_field(app, FieldSlot::Code) else {
+      set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
+      return;
+   };
+   match target {
+      EditorTarget::Plugin(plugin) => save_code(&plugin, &code),
+      EditorTarget::ThemeFile(file) => {
+         match crate::mana_theme::save_theme_source(&crate::looks::themes_dir(), &file, &code) {
+            Ok(()) => {
+               close_active();
+               phoenix_ui_desktop::toast(&format!("Saved {file}"));
+               force_redraw();
+            },
+            Err(err) => set_editor_status(FieldStatus::Failed(err)),
+         }
+      },
+      EditorTarget::QuickCss => {
+         match crate::mana_theme::set_quick_css(&code) {
+            Ok(()) => {
+               close_active();
+               phoenix_ui_desktop::toast("Saved Custom CSS");
+               force_redraw();
+            },
+            Err(err) => set_editor_status(FieldStatus::Failed(err)),
+         }
+      },
+   }
+}
+
+fn submit_install_url(app: *mut c_void) {
+   let target = match active_modal().active.as_ref() {
+      Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
+      _ => return,
+   };
+   match target {
+      FieldTarget::Install | FieldTarget::InstallTheme => {},
+      FieldTarget::Setting(field) => {
+         save_setting(app, &field);
+         return;
+      },
+      FieldTarget::Prompt(prompt) => {
+         let Some(raw) = read_field(app, FieldSlot::Url) else {
+            set_install_status(FieldStatus::Failed(
+               "Could not read the text field".to_owned(),
             ));
-            std::thread::spawn(move || {
-               match phoenix_runtime::install(&url) {
-                  Ok(installed) => {
-                     close_active();
-                     phoenix_ui_desktop::toast(&installed.to_string());
-                  },
-                  Err(err) => {
-                     set_install_status(FieldStatus::Failed(err.to_string()));
-                  },
-               }
-            });
-         },
+            return;
+         };
+         let text = raw.trim().to_owned();
+         if text.is_empty() {
+            return;
+         }
+         close_active();
+         std::thread::spawn(move || (prompt.on_submit)(text));
+         return;
+      },
+   }
+   let Some(raw) = read_field(app, FieldSlot::Url) else {
+      set_install_status(FieldStatus::Failed("Could not read URL field".to_owned()));
+      return;
+   };
+   let url = raw.trim().to_owned();
+   let is_theme = matches!(target, FieldTarget::InstallTheme);
+   if url.is_empty() {
+      let msg = if is_theme {
+         "Enter an https:// link to a .theme.css or .theme.json file"
+      } else {
+         "Enter an https:// link to a plugin .js file"
+      };
+      set_install_status(FieldStatus::Failed(msg.to_owned()));
+      return;
+   }
+   let working = if is_theme {
+      "Downloading and installing theme..."
+   } else {
+      "Downloading and installing plugin..."
+   };
+   set_install_status(FieldStatus::Working(working.to_owned()));
+   std::thread::spawn(move || {
+      if is_theme {
+         match crate::mana_theme::install_theme_url(&crate::looks::themes_dir(), &url) {
+            Ok(file) => {
+               close_active();
+               phoenix_ui_desktop::toast(&format!("Installed & enabled {file}"));
+               force_redraw();
+            },
+            Err(err) => set_install_status(FieldStatus::Failed(err)),
+         }
+      } else {
+         match phoenix_runtime::install(&url) {
+            Ok(installed) => {
+               close_active();
+               phoenix_ui_desktop::toast(&installed.to_string());
+            },
+            Err(err) => set_install_status(FieldStatus::Failed(err.to_string())),
+         }
       }
    });
 }
@@ -1795,10 +1845,27 @@ pub fn close_page(id: u64) {
 
 /// Opens a native GPUI multiline code editor modal for `plugin`.
 pub fn open_code_editor(plugin: String, initial_source: String) {
+   open_editor(EditorTarget::Plugin(plugin), initial_source, page_shown());
+}
+
+/// Opens a native GPUI multiline CSS editor modal for an installed theme file.
+pub fn open_theme_editor(file: String, initial_css: String) {
+   open_editor(EditorTarget::ThemeFile(file), initial_css, page_shown());
+}
+
+/// Opens the native GPUI multiline editor modal for Custom CSS (`QuickCSS`).
+pub fn open_quick_css_editor(initial_css: String) {
+   open_editor(EditorTarget::QuickCss, initial_css, None);
+}
+
+fn open_editor(
+   target: EditorTarget,
+   initial_source: String,
+   under: Option<(u64, PageModalSpec)>,
+) {
    resolve_pending_choice();
-   let under = page_shown();
    set_active(ActiveModal::CodeEditor(CodeEditorModal {
-      plugin,
+      target,
       pending_init: Some(initial_source),
       status: FieldStatus::Idle,
       excerpt: None,
@@ -1807,11 +1874,22 @@ pub fn open_code_editor(plugin: String, initial_source: String) {
    }));
 }
 
-/// Opens a native GPUI single-line URL installer modal.
+/// Opens a native GPUI single-line URL installer modal for plugins.
 pub fn open_install_url() {
    resolve_pending_choice();
    set_active(ActiveModal::InstallUrl(InstallUrlModal {
       target:       FieldTarget::Install,
+      pending_init: Some(String::new()),
+      status:       FieldStatus::Idle,
+      under:        None,
+   }));
+}
+
+/// Opens a native GPUI single-line URL installer modal for `BetterDiscord` themes.
+pub fn open_install_theme_url() {
+   resolve_pending_choice();
+   set_active(ActiveModal::InstallUrl(InstallUrlModal {
+      target:       FieldTarget::InstallTheme,
       pending_init: Some(String::new()),
       status:       FieldStatus::Idle,
       under:        None,
@@ -2673,6 +2751,7 @@ const ALIGN_START: u8 = 2;
 /// Lines the plugin code editor shows; it scrolls past them.
 const EDITOR_ROWS: u8 = 30;
 const CODE_PLACEHOLDER: &str = "// Plugin JavaScript source...";
+const CSS_PLACEHOLDER: &str = "/* :root { --bg-primary: #1e1e2e; --accent-color: #cba6f7; } */";
 /// Rows of a multiline setting's field.
 const SETTING_ROWS: u8 = 8;
 
@@ -3704,6 +3783,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          (spec.title, None, 2, body, footer)
       },
       Snapshot::CodeEditor(ed) => {
+         let placeholder = match &ed.target {
+            EditorTarget::Plugin(_) => CODE_PLACEHOLDER,
+            EditorTarget::ThemeFile(_) | EditorTarget::QuickCss => CSS_PLACEHOLDER,
+         };
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
@@ -3729,7 +3812,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                }
             } else if let Some(tf) = FIELD_SYM.get()
                && let Some(ent) =
-                  unsafe { ensure_field_entity(app, window, FieldSlot::Code, CODE_PLACEHOLDER) }
+                  unsafe { ensure_field_entity(app, window, FieldSlot::Code, placeholder) }
             {
                if let Some(init) = &ed.pending_init {
                   // SAFETY: `app` is live and `ent` is its field.
@@ -3739,8 +3822,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                }
                // Unset, Mana shows a few lines; fix it at a page of code.
                // SAFETY: `ent` is the live editor field's entity.
-               let mut ta_any =
-                  unsafe { field_element(tf, ent, Some(EDITOR_ROWS), CODE_PLACEHOLDER) };
+               let mut ta_any = unsafe { field_element(tf, ent, Some(EDITOR_ROWS), placeholder) };
                if let Some(mut wrap) = gpui::v_stack(4.0) {
                   gpui::style_div(&mut wrap, |s| {
                      s.length(s.at.size[0], W_FULL);
@@ -3764,6 +3846,27 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          } else {
             "Preview"
          };
+         let (title, subtitle, save_label) = match &ed.target {
+            EditorTarget::Plugin(plugin) => (
+               format!("Edit Plugin · {plugin}"),
+               None,
+               "Save & Reload",
+            ),
+            EditorTarget::ThemeFile(file) => (
+               format!("Edit Theme · {file}"),
+               None,
+               "Save & Apply",
+            ),
+            EditorTarget::QuickCss => (
+               "Custom CSS (QuickCSS)".to_owned(),
+               Some(
+                  "Layered over active themes using :root variables, @import, --radius-scale, \
+                   --font-primary, and --font-code."
+                     .to_owned(),
+               ),
+               "Save & Apply",
+            ),
+         };
          let footer = [
             footer_button(
                "sunbird-edit-cancel",
@@ -3785,14 +3888,14 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             ),
             footer_button(
                "sunbird-edit-save",
-               "Save & Reload",
+               save_label,
                BtnVariant::Primary,
-               ModalAction::SaveCode(ed.plugin.clone()),
+               ModalAction::SaveCode(ed.target),
             ),
          ];
          (
-            format!("Edit Plugin · {}", ed.plugin),
-            None,
+            title,
+            subtitle,
             3,
             body,
             footer.into_iter().flatten().collect(),
@@ -3804,6 +3907,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
             let placeholder = match &inst.target {
                FieldTarget::Install => "https://example.com/plugin.js",
+               FieldTarget::InstallTheme => "https://example.com/theme.theme.css",
                FieldTarget::Setting(_) => "Leave empty to clear",
                FieldTarget::Prompt(_) => "",
             };
@@ -3847,6 +3951,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          if !matches!(inst.status, FieldStatus::Working(_)) {
             let submit = match inst.target {
                FieldTarget::Install => "Install Plugin",
+               FieldTarget::InstallTheme => "Install Theme",
                FieldTarget::Setting(_) => "Save",
                FieldTarget::Prompt(_) => "Send",
             };
@@ -3864,6 +3969,16 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                (
                   "Install Plugin from URL".to_owned(),
                   Some("Paste an https:// URL pointing to a Sunbird .js plugin bundle.".to_owned()),
+               )
+            },
+            FieldTarget::InstallTheme => {
+               (
+                  "Install Theme from URL".to_owned(),
+                  Some(
+                     "Paste an https:// URL (including GitHub blob links) to a .theme.css or \
+                      .theme.json file."
+                        .to_owned(),
+                  ),
                )
             },
          };

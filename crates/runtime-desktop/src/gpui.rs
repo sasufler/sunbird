@@ -377,18 +377,26 @@ static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
    Plugins,
+   Themes,
    Catalog,
    General,
    Updater,
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 4] = [Self::General, Self::Plugins, Self::Catalog, Self::Updater];
+   pub(crate) const ALL: [Self; 5] = [
+      Self::General,
+      Self::Plugins,
+      Self::Themes,
+      Self::Catalog,
+      Self::Updater,
+   ];
 
    pub(crate) const fn title(self) -> &'static str {
       match self {
          Self::General => "Sunbird",
          Self::Plugins => "Plugins",
+         Self::Themes => "Themes",
          Self::Catalog => "Plugin Catalog",
          Self::Updater => "Updater",
       }
@@ -398,6 +406,7 @@ impl Tab {
       match self {
          Self::General => "sunbird-settings",
          Self::Plugins => "sunbird-plugins",
+         Self::Themes => "sunbird-themes",
          Self::Catalog => "sunbird-catalog",
          Self::Updater => "sunbird-updater",
       }
@@ -419,11 +428,20 @@ enum PluginFilter {
    Disabled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeFilter {
+   All,
+   Enabled,
+   Disabled,
+}
+
 #[derive(Clone)]
 struct UiState {
    tab:                 Tab,
    filter:              PluginFilter,
    filter_open:         bool,
+   theme_filter:        ThemeFilter,
+   theme_filter_open:   bool,
    catalog_filter:      Option<CatalogGroup>,
    catalog_filter_open: bool,
 }
@@ -442,6 +460,8 @@ impl Default for UiState {
          tab:                 Tab::General,
          filter:              PluginFilter::All,
          filter_open:         false,
+         theme_filter:        ThemeFilter::All,
+         theme_filter_open:   false,
          catalog_filter:      None,
          catalog_filter_open: false,
       }
@@ -455,6 +475,8 @@ enum Action {
    SetTab(Tab),
    SetFilter(PluginFilter),
    ToggleFilterMenu,
+   SetThemeFilter(ThemeFilter),
+   ToggleThemeFilterMenu,
    SetCatalogFilter(Option<CatalogGroup>),
    ToggleCatalogFilterMenu,
    OpenPlugin(String),
@@ -474,6 +496,18 @@ enum Action {
    InstallFromFile,
    UninstallPlugin(String),
    InstallCatalog(String),
+   ToggleTheme(String),
+   OpenTheme(String),
+   EditTheme(String),
+   DeleteTheme(String),
+   OpenQuickCss,
+   ClearQuickCss,
+   OpenThemesFolder,
+   OpenInstallThemeUrl,
+   InstallThemeFromFile,
+   ReloadThemes,
+   DisableAllThemes,
+   MoveTheme(String, isize),
    /// A native `Select`'s options, picked by index.
    Choose(Vec<Self>),
 }
@@ -532,6 +566,18 @@ unsafe fn switch_callback(
             std::thread::spawn(crate::config::save_or_report);
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
+         Action::ToggleTheme(file) => {
+            std::thread::spawn(move || {
+               match crate::mana_theme::toggle_file(&crate::looks::themes_dir(), &file, on) {
+                  Ok(_) => crate::modal::force_redraw(),
+                  Err(err) => {
+                     log::warn!("sunbird themes: toggle {file}: {err}");
+                     phoenix_ui_desktop::toast(&format!("Theme error: {err}"));
+                     crate::modal::force_redraw();
+                  },
+               }
+            });
+         },
          _ => {},
       }
    });
@@ -675,9 +721,111 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                }
             });
          },
-         _ => {},
+         other => run_theme_action(other, window, app),
       }
    });
+}
+
+fn run_theme_action(action: Action, window: *mut c_void, app: *mut c_void) {
+   match action {
+      Action::SetThemeFilter(filter) => {
+         let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         ui.theme_filter = filter;
+         ui.theme_filter_open = false;
+      },
+      Action::ToggleThemeFilterMenu => {
+         let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         ui.theme_filter_open = !ui.theme_filter_open;
+      },
+      Action::OpenTheme(file) => open_theme_page(&file, window, app),
+      Action::EditTheme(file) => {
+         match crate::mana_theme::read_theme_source(&crate::looks::themes_dir(), &file) {
+            Ok(source) => crate::modal::open_theme_editor(file, source),
+            Err(err) => phoenix_ui_desktop::toast(&format!("Could not read {file}: {err}")),
+         }
+      },
+      Action::DeleteTheme(file) => {
+         match crate::mana_theme::delete_theme(&crate::looks::themes_dir(), &file) {
+            Ok(()) => {
+               phoenix_ui_desktop::toast(&format!("Deleted {file}"));
+               crate::modal::force_redraw();
+            },
+            Err(err) => phoenix_ui_desktop::toast(&format!("Delete failed: {err}")),
+         }
+      },
+      Action::OpenQuickCss => {
+         crate::modal::open_quick_css_editor(crate::mana_theme::quick_css());
+      },
+      Action::ClearQuickCss => {
+         match crate::mana_theme::set_quick_css("") {
+            Ok(()) => {
+               phoenix_ui_desktop::toast("Cleared Custom CSS");
+               crate::modal::force_redraw();
+            },
+            Err(err) => phoenix_ui_desktop::toast(&format!("Clear failed: {err}")),
+         }
+      },
+      Action::OpenThemesFolder => {
+         let dir = crate::looks::themes_dir();
+         std::thread::spawn(move || crate::gpui_theme::open_dir(&dir));
+      },
+      Action::OpenInstallThemeUrl => {
+         crate::modal::open_install_theme_url();
+      },
+      Action::InstallThemeFromFile => {
+         std::thread::spawn(install_theme_from_file);
+      },
+      Action::ReloadThemes => {
+         std::thread::spawn(|| {
+            let dir = crate::looks::themes_dir();
+            crate::mana_theme::clear_import_cache(&dir);
+            match crate::mana_theme::reload_active() {
+               Ok(Some(_)) => phoenix_ui_desktop::toast("Reloaded active themes"),
+               Ok(None) => phoenix_ui_desktop::toast("Theme list refreshed"),
+               Err(err) => phoenix_ui_desktop::toast(&format!("Reload failed: {err}")),
+            }
+            crate::modal::force_redraw();
+         });
+      },
+      Action::DisableAllThemes => {
+         match crate::mana_theme::disable_all(&crate::looks::themes_dir()) {
+            Ok(()) => {
+               phoenix_ui_desktop::toast("Disabled all themes");
+               crate::modal::force_redraw();
+            },
+            Err(err) => phoenix_ui_desktop::toast(&format!("Disable failed: {err}")),
+         }
+      },
+      Action::MoveTheme(file, delta) => {
+         std::thread::spawn(move || {
+            match crate::mana_theme::move_file(&crate::looks::themes_dir(), &file, delta) {
+               Ok(()) => {
+                  refresh_theme_page(&file);
+                  crate::modal::force_redraw();
+               },
+               Err(err) => phoenix_ui_desktop::toast(&format!("Move failed: {err}")),
+            }
+         });
+      },
+      _ => {},
+   }
+}
+
+fn install_theme_from_file() {
+   let Some((file_name, bytes)) = phoenix_ui_desktop::pick_theme_file() else {
+      return;
+   };
+   match crate::mana_theme::install_theme_bytes(&crate::looks::themes_dir(), &file_name, &bytes) {
+      Ok(installed) => {
+         log::info!("sunbird themes: installed {installed} from {file_name}");
+         phoenix_ui_desktop::toast(&format!("Installed & enabled {installed}"));
+         crate::modal::force_redraw();
+      },
+      Err(err) => {
+         log::warn!("sunbird themes: install file {file_name}: {err}");
+         phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+      },
+   }
 }
 
 /// Whether [`locate()`] resolved the builders.
@@ -2470,6 +2618,10 @@ pub fn render_sunbird_page(
          let search = crate::modal::search_field(app, window);
          root = render_plugins_tab(&b, root, &plugins, &ui, search);
       },
+      Tab::Themes => {
+         let search = crate::modal::search_field(app, window);
+         root = render_themes_tab(&b, root, &ui, search);
+      },
       Tab::Catalog => {
          let search = crate::modal::search_field(app, window);
          let installed: HashSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
@@ -2501,11 +2653,17 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
 
    let mut top = b.h_row(12.0, true);
    let mut names = b.v_stack(4.0);
-   let counts = if total == 0 {
+   let enabled_themes = crate::mana_theme::enabled_files().len();
+   let mut counts = if total == 0 {
       format!("v{} · No plugins installed yet", update::VERSION)
    } else {
       format!("v{} · {enabled} of {total} plugins on", update::VERSION)
    };
+   if enabled_themes > 0 {
+      use std::fmt::Write as _;
+      let plural = if enabled_themes == 1 { "theme" } else { "themes" };
+      let _ = write!(counts, " · {enabled_themes} {plural} on");
+   }
    // The styled lines need optional symbols; a build without them still names
    // Sunbird and its version through the required text block.
    match (
@@ -2665,6 +2823,7 @@ fn render_filters(
    ));
    let id = match dropdown.toggle {
       Action::ToggleCatalogFilterMenu => "sunbird-catalog-filter",
+      Action::ToggleThemeFilterMenu => "sunbird-theme-filter",
       _ => "sunbird-plugin-filter",
    };
    if b.sym.div_push_any.is_some()
@@ -2909,6 +3068,404 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
    }
    let badge = b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform));
    grid_card(b, &plugin.name, &desc, badge, controls)
+}
+
+impl ThemeFilter {
+   const fn label(self) -> &'static str {
+      match self {
+         Self::All => "Show All",
+         Self::Enabled => "Show Enabled",
+         Self::Disabled => "Show Disabled",
+      }
+   }
+
+   const fn keeps(self, enabled: bool) -> bool {
+      match self {
+         Self::All => true,
+         Self::Enabled => enabled,
+         Self::Disabled => !enabled,
+      }
+   }
+}
+
+fn quick_css_card(b: &Builder, enabled_count: usize) -> RawDiv {
+   let quick = crate::mana_theme::quick_css();
+   let has_css = !quick.trim().is_empty();
+   let desc = if has_css {
+      let lines = quick.lines().count();
+      format!("Active ({lines} lines) · layered over enabled themes.")
+   } else {
+      "Add custom BetterDiscord CSS variables, @import rules, --radius-scale, or font overrides."
+         .to_owned()
+   };
+   let mut card = b.card(10.0, 14.0, 8.0, 0.20);
+   card = b.push_div(
+      card,
+      b.action_row(
+         "sunbird-themes-quickcss",
+         "Custom CSS (QuickCSS)",
+         &desc,
+         "Edit Custom CSS",
+         BtnVariant::Primary,
+         BtnSize::Small,
+         Action::OpenQuickCss,
+      ),
+   );
+   if has_css || enabled_count > 0 {
+      let mut row = b.h_row(8.0, false);
+      if has_css {
+         row = b.push_button(
+            row,
+            "sunbird-themes-quickcss-clear",
+            "Clear Custom CSS",
+            BtnVariant::Secondary,
+            BtnSize::Small,
+            Action::ClearQuickCss,
+         );
+      }
+      if enabled_count > 0 {
+         row = b.push_button(
+            row,
+            "sunbird-themes-disable-all",
+            "Disable All Themes",
+            BtnVariant::Secondary,
+            BtnSize::Small,
+            Action::DisableAllThemes,
+         );
+      }
+      card = b.push_div(card, row);
+   }
+   card
+}
+
+fn render_themes_tab(
+   b: &Builder,
+   mut root: RawDiv,
+   ui: &UiState,
+   search: Option<crate::modal::PageField>,
+) -> RawDiv {
+   if !crate::mana_theme::is_supported() {
+      let mut box_div = b.card(8.0, 14.0, 8.0, 0.20);
+      box_div = b.push_div(
+         box_div,
+         b.text_block(
+            "Themes unavailable on this Discord build",
+            "Sunbird could not hook ManaTheme on this build.",
+         ),
+      );
+      return b.push_div(root, box_div);
+   }
+
+   let themes_dir = crate::looks::themes_dir();
+   let enabled = crate::mana_theme::enabled_files();
+   root = b.push_div(root, quick_css_card(b, enabled.len()));
+
+   let mut actions = b.h_row(6.0, false);
+   actions = b.push_button(
+      actions,
+      "sunbird-themes-install-url",
+      "+ URL",
+      BtnVariant::Primary,
+      BtnSize::Small,
+      Action::OpenInstallThemeUrl,
+   );
+   actions = b.push_button(
+      actions,
+      "sunbird-themes-install-file",
+      "+ File...",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::InstallThemeFromFile,
+   );
+   actions = b.push_button(
+      actions,
+      "sunbird-themes-open-dir",
+      "Open Folder",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::OpenThemesFolder,
+   );
+   actions = b.push_button(
+      actions,
+      "sunbird-themes-reload",
+      "Reload",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::ReloadThemes,
+   );
+
+   let filters = [ThemeFilter::All, ThemeFilter::Enabled, ThemeFilter::Disabled];
+   let dropdown = Dropdown {
+      label:   ui.theme_filter.label(),
+      open:    ui.theme_filter_open,
+      toggle:  Action::ToggleThemeFilterMenu,
+      options: filters
+         .into_iter()
+         .map(|filter| {
+            (
+               filter.label(),
+               filter == ui.theme_filter,
+               Action::SetThemeFilter(filter),
+            )
+         })
+         .collect(),
+   };
+   let (filtered_root, query) = render_filters(b, root, search, &dropdown, actions);
+   root = filtered_root;
+
+   let installed = phoenix_themes::list_themes(&themes_dir);
+   let cards = installed
+      .iter()
+      .filter_map(|entry| {
+         let stack_pos = enabled.iter().position(|f| f == &entry.file);
+         let keep = ui.theme_filter.keeps(stack_pos.is_some())
+            && matches_query(
+               &entry.meta.name,
+               entry.meta.description.as_deref(),
+               &query,
+            );
+         keep.then(|| theme_card(b, entry, stack_pos, enabled.len()))
+      })
+      .collect();
+   let empty = if installed.is_empty() {
+      "No .theme.css or .theme.json themes yet. Click + URL, + File..., or Open Folder to add one."
+   } else {
+      "No themes match the current filters."
+   };
+   render_grid(b, root, "Themes", cards, empty)
+}
+
+fn theme_card(
+   b: &Builder,
+   entry: &phoenix_themes::InstalledTheme,
+   stack_pos: Option<usize>,
+   total_enabled: usize,
+) -> RawDiv {
+   let mut parts = Vec::new();
+   match (&entry.meta.version, &entry.meta.author) {
+      (Some(v), Some(a)) => parts.push(format!("v{v} by {a}")),
+      (Some(v), None) => parts.push(format!("v{v}")),
+      (None, Some(a)) => parts.push(format!("by {a}")),
+      (None, None) => {},
+   }
+   if let Some(description) = entry.meta.description.as_deref().filter(|d| !d.is_empty()) {
+      parts.push(description.to_owned());
+   }
+   let desc = parts.join(" · ");
+
+   let pal = crate::mana_theme::sunbird_palette();
+   let badge = if let Some(idx) = stack_pos
+      && total_enabled > 1
+   {
+      let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
+      b.chip(&format!("#{}", idx + 1), accent, 0.16)
+   } else if let Some(mode) = entry.meta.mode {
+      let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+      let label = match mode {
+         phoenix_themes::ThemeMode::Dark => "Dark",
+         phoenix_themes::ThemeMode::Light => "Light",
+      };
+      b.chip(label, muted, 0.14)
+   } else {
+      None
+   };
+
+   let mut controls = b.h_row(8.0, false);
+   if let Some(icon) = b.icon_button(INFO_SVG, "i", Action::OpenTheme(entry.file.clone())) {
+      controls = b.push_div(controls, icon);
+   }
+   controls = b.push_div(
+      controls,
+      b.switch_row(
+         &format!("sunbird-theme-{}", entry.file),
+         "",
+         None,
+         stack_pos.is_some(),
+         Action::ToggleTheme(entry.file.clone()),
+      ),
+   );
+   grid_card(b, &entry.meta.name, &desc, badge, controls)
+}
+
+static THEME_PAGE: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+fn open_theme_page(file: &str, window: *mut c_void, app: *mut c_void) {
+   if !supports_accessories() {
+      log::warn!("desktop theme page: GPUI text elements unavailable, not opening {file}");
+      return;
+   }
+   crate::modal::refill_page_fields();
+   if let Some(spec) = theme_page(file) {
+      crate::modal::prime_page(&spec, app, window);
+      *THEME_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
+         Some((crate::modal::open_page(spec), file.to_owned()));
+   }
+}
+
+fn theme_page_id(file: &str) -> Option<u64> {
+   THEME_PAGE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|(_, owner)| owner == file)
+      .map(|(id, _)| *id)
+}
+
+fn refresh_theme_page(file: &str) {
+   if let (Some(id), Some(spec)) = (theme_page_id(file), theme_page(file)) {
+      crate::modal::replace_page(id, spec);
+   }
+   crate::modal::force_redraw();
+}
+
+fn theme_about_text(
+   entry: &phoenix_themes::InstalledTheme,
+   stack_pos: Option<usize>,
+   total_enabled: usize,
+) -> String {
+   let mut about = Vec::new();
+   match (&entry.meta.version, &entry.meta.author) {
+      (Some(v), Some(a)) => about.push(format!("v{v} by {a}")),
+      (Some(v), None) => about.push(format!("v{v}")),
+      (None, Some(a)) => about.push(format!("By {a}")),
+      (None, None) => {},
+   }
+   about.push(format!("File: {}", entry.file));
+   if let Some(mode) = entry.meta.mode {
+      let label = match mode {
+         phoenix_themes::ThemeMode::Dark => "Dark",
+         phoenix_themes::ThemeMode::Light => "Light",
+      };
+      about.push(format!("Mode: {label}"));
+   }
+   if let Some(idx) = stack_pos {
+      about.push(format!(
+         "Status: Enabled (layer {} of {total_enabled})",
+         idx + 1
+      ));
+   } else {
+      about.push("Status: Disabled".to_owned());
+   }
+   about.join("\n")
+}
+
+fn theme_footer_actions(
+   entry: &phoenix_themes::InstalledTheme,
+   enabled: bool,
+) -> Vec<ModalButton> {
+   let mut actions = Vec::new();
+   let edit_label = if entry.file.to_ascii_lowercase().ends_with(".theme.json") {
+      "Edit JSON"
+   } else {
+      "Edit CSS"
+   };
+   let owned = entry.file.clone();
+   actions.push(page_button(edit_label, false, move || {
+      run(
+         Action::EditTheme(owned.clone()),
+         std::ptr::null_mut(),
+         std::ptr::null_mut(),
+      );
+   }));
+
+   if let Some(url) = entry
+      .meta
+      .source
+      .clone()
+      .or_else(|| entry.meta.website.clone())
+      .filter(|u| u.starts_with("https://"))
+   {
+      actions.push(page_button("Open Source", false, move || {
+         let _ = phoenix_ui_desktop::open_url(&url);
+      }));
+   }
+
+   let owned = entry.file.clone();
+   if enabled {
+      actions.push(page_button("Reload", false, move || {
+         let _ = crate::mana_theme::reload_active();
+         refresh_theme_page(&owned);
+      }));
+   } else {
+      actions.push(ModalButton {
+         label:    "Delete".to_owned(),
+         danger:   true,
+         primary:  false,
+         on_press: Arc::new(move || {
+            run(
+               Action::DeleteTheme(owned.clone()),
+               std::ptr::null_mut(),
+               std::ptr::null_mut(),
+            );
+            if let Some(id) = theme_page_id(&owned) {
+               crate::modal::close_page(id);
+            }
+         }),
+      });
+   }
+   actions
+}
+
+fn theme_page(file: &str) -> Option<PageModalSpec> {
+   let dir = crate::looks::themes_dir();
+   let entry = phoenix_themes::list_themes(&dir)
+      .into_iter()
+      .find(|t| t.file == file)?;
+   let enabled = crate::mana_theme::enabled_files();
+   let stack_pos = enabled.iter().position(|f| f == &entry.file);
+
+   let mut sections = Vec::new();
+   if let Some(desc) = &entry.meta.description {
+      sections.push(ModalSection::Text {
+         title: None,
+         text:  desc.clone(),
+      });
+   }
+   sections.push(ModalSection::Text {
+      title: Some("About".to_owned()),
+      text:  theme_about_text(&entry, stack_pos, enabled.len()),
+   });
+
+   if let Some(idx) = stack_pos
+      && enabled.len() >= 2
+   {
+      let mut order_buttons = Vec::new();
+      if idx > 0 {
+         let owned = entry.file.clone();
+         order_buttons.push(page_button("Move Down", false, move || {
+            run(
+               Action::MoveTheme(owned.clone(), -1),
+               std::ptr::null_mut(),
+               std::ptr::null_mut(),
+            );
+         }));
+      }
+      if idx + 1 < enabled.len() {
+         let owned = entry.file.clone();
+         order_buttons.push(page_button("Move Up", false, move || {
+            run(
+               Action::MoveTheme(owned.clone(), 1),
+               std::ptr::null_mut(),
+               std::ptr::null_mut(),
+            );
+         }));
+      }
+      if !order_buttons.is_empty() {
+         sections.push(ModalSection::Buttons {
+            title:   Some("Stack Priority (higher layers override lower)".to_owned()),
+            buttons: order_buttons,
+         });
+      }
+   }
+
+   sections.push(ModalSection::Footer(theme_footer_actions(
+      &entry,
+      stack_pos.is_some(),
+   )));
+   Some(PageModalSpec {
+      title: entry.meta.name,
+      sections,
+   })
 }
 
 /// The filters, then the site's plugins as a grid of cards, each with its

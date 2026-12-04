@@ -257,6 +257,189 @@ pub(crate) fn parse_number(s: &str) -> Option<(f32, &str)> {
    v.is_finite().then_some((v, &s[end..]))
 }
 
+fn split_top_level_args(inner: &str) -> Vec<&str> {
+   let mut out = Vec::new();
+   let bytes = inner.as_bytes();
+   let mut depth = 0usize;
+   let mut start: Option<usize> = None;
+   for (i, &b) in bytes.iter().enumerate() {
+      match b {
+         b'(' => {
+            if start.is_none() {
+               start = Some(i);
+            }
+            depth += 1;
+         },
+         b')' => depth = depth.saturating_sub(1),
+         b' ' | b',' | b'/' | b'\t' if depth == 0 => {
+            if let Some(s) = start.take() {
+               out.push(&inner[s..i]);
+            }
+         },
+         _ => {
+            if start.is_none() {
+               start = Some(i);
+            }
+         },
+      }
+   }
+   if let Some(s) = start {
+      out.push(&inner[s..]);
+   }
+   out
+}
+
+#[derive(Clone, Copy)]
+struct CalcVal {
+   val:  f32,
+   unit: &'static str,
+}
+
+fn static_unit(unit: &str) -> Option<&'static str> {
+   match unit {
+      "" => Some(""),
+      "%" => Some("%"),
+      "deg" => Some("deg"),
+      "rad" => Some("rad"),
+      "grad" => Some("grad"),
+      "turn" => Some("turn"),
+      _ => None,
+   }
+}
+
+struct CalcParser<'a> {
+   src:   &'a [u8],
+   pos:   usize,
+   depth: usize,
+}
+
+impl CalcParser<'_> {
+   const fn skip_ws(&mut self) {
+      while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+         self.pos += 1;
+      }
+   }
+
+   fn parse_expr(&mut self) -> Option<CalcVal> {
+      let mut left = self.parse_term()?;
+      loop {
+         self.skip_ws();
+         let Some(&op) = self.src.get(self.pos) else {
+            break;
+         };
+         if op != b'+' && op != b'-' {
+            break;
+         }
+         self.pos += 1;
+         let right = self.parse_term()?;
+         let unit = if left.unit.is_empty() {
+            right.unit
+         } else {
+            left.unit
+         };
+         let val = if op == b'+' {
+            left.val + right.val
+         } else {
+            left.val - right.val
+         };
+         if !val.is_finite() {
+            return None;
+         }
+         left = CalcVal { val, unit };
+      }
+      Some(left)
+   }
+
+   fn parse_term(&mut self) -> Option<CalcVal> {
+      let mut left = self.parse_factor()?;
+      loop {
+         self.skip_ws();
+         let Some(&op) = self.src.get(self.pos) else {
+            break;
+         };
+         if op != b'*' && op != b'/' {
+            break;
+         }
+         self.pos += 1;
+         let right = self.parse_factor()?;
+         let unit = if left.unit.is_empty() {
+            right.unit
+         } else {
+            left.unit
+         };
+         let val = if op == b'*' {
+            left.val * right.val
+         } else {
+            if right.val == 0.0 {
+               return None;
+            }
+            left.val / right.val
+         };
+         if !val.is_finite() {
+            return None;
+         }
+         left = CalcVal { val, unit };
+      }
+      Some(left)
+   }
+
+   fn parse_factor(&mut self) -> Option<CalcVal> {
+      self.skip_ws();
+      if self.pos >= self.src.len() {
+         return None;
+      }
+      if self.src[self.pos] == b'(' {
+         if self.depth >= 8 {
+            return None;
+         }
+         self.pos += 1;
+         self.depth += 1;
+         let inner = self.parse_expr();
+         self.depth -= 1;
+         let val = inner?;
+         self.skip_ws();
+         if self.src.get(self.pos) != Some(&b')') {
+            return None;
+         }
+         self.pos += 1;
+         return Some(val);
+      }
+      let slice = std::str::from_utf8(&self.src[self.pos..]).ok()?;
+      let (val, rest) = parse_number(slice)?;
+      let unit_len = rest
+         .find(|c: char| !(c.is_ascii_alphabetic() || c == '%'))
+         .unwrap_or(rest.len());
+      let unit = static_unit(&rest[..unit_len])?;
+      self.pos = self.src.len() - rest.len() + unit_len;
+      Some(CalcVal { val, unit })
+   }
+}
+
+fn eval_calc(tok: &str) -> Option<(f32, &'static str)> {
+   let trimmed = tok.trim();
+   let inner = trimmed.strip_prefix("calc(")?.strip_suffix(')')?;
+   let mut parser = CalcParser {
+      src:   inner.as_bytes(),
+      pos:   0,
+      depth: 0,
+   };
+   let res = parser.parse_expr()?;
+   parser.skip_ws();
+   if parser.pos != parser.src.len() {
+      return None;
+   }
+   Some((res.val, res.unit))
+}
+
+fn parse_arg_value(tok: &str) -> Option<(f32, &str)> {
+   let trimmed = tok.trim();
+   if trimmed.starts_with("calc(") {
+      eval_calc(trimmed)
+   } else {
+      parse_number(trimmed)
+   }
+}
+
 fn color_args(text: &str) -> Option<Vec<(f32, &str)>> {
    let open = text.find('(')?;
    let close = text.rfind(')')?;
@@ -264,10 +447,9 @@ fn color_args(text: &str) -> Option<Vec<(f32, &str)>> {
       return None;
    }
    let inner = &text[open + 1..close];
-   let args = inner
-      .split([' ', ',', '/', '\t'])
-      .filter(|t| !t.is_empty())
-      .map(parse_number)
+   let args = split_top_level_args(inner)
+      .into_iter()
+      .map(parse_arg_value)
       .collect::<Option<Vec<_>>>()?;
    (3..=4).contains(&args.len()).then_some(args)
 }
@@ -329,8 +511,118 @@ fn named_css_color(name: &str) -> Option<Color> {
    Some(Color::rgb(rgb.0, rgb.1, rgb.2))
 }
 
+fn angle_turns(hue: f32, unit: &str) -> Option<f32> {
+   match unit {
+      "turn" => Some(hue),
+      "grad" => Some(hue / 400.0),
+      "rad" => Some(hue / std::f32::consts::TAU),
+      "" | "deg" => Some(hue / 360.0),
+      _ => None,
+   }
+}
+
+#[expect(
+   clippy::suboptimal_flops,
+   reason = "standard OKLab to linear sRGB matrix"
+)]
+fn oklab_to_color(l: f32, a: f32, b: f32, alpha: f32) -> Color {
+   let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+   let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+   let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+
+   let lc = l_ * l_ * l_;
+   let mc = m_ * m_ * m_;
+   let sc = s_ * s_ * s_;
+
+   let lin_r = 4.076_741_7 * lc - 3.307_711_6 * mc + 0.230_969_94 * sc;
+   let lin_g = -1.268_438 * lc + 2.609_757_4 * mc - 0.341_319_38 * sc;
+   let lin_b = -0.004_196_086_3 * lc - 0.703_418_6 * mc + 1.707_614_7 * sc;
+
+   let encode = |c: f32| -> u8 {
+      let c = clamp01(c);
+      let srgb = if c <= 0.003_130_8 {
+         12.92 * c
+      } else {
+         1.055 * c.powf(1.0 / 2.4) - 0.055
+      };
+      channel_to_u8(srgb)
+   };
+
+   Color::rgba(
+      encode(lin_r),
+      encode(lin_g),
+      encode(lin_b),
+      channel_to_u8(alpha),
+   )
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+   let mut parts = Vec::new();
+   let mut depth = 0usize;
+   let mut start = 0usize;
+   for (i, b) in s.bytes().enumerate() {
+      match b {
+         b'(' => depth += 1,
+         b')' => depth = depth.saturating_sub(1),
+         b',' if depth == 0 => {
+            parts.push(s[start..i].trim());
+            start = i + 1;
+         },
+         _ => {},
+      }
+   }
+   parts.push(s[start..].trim());
+   parts
+}
+
+fn parse_mix_component(part: &str) -> Option<(Color, Option<f32>)> {
+   let tokens = split_top_level_args(part);
+   match tokens.as_slice() {
+      [c] => Some((parse_css_color(c)?, None)),
+      [first, second] => {
+         if let Some((pct, "%")) = parse_arg_value(second) {
+            Some((parse_css_color(first)?, Some(pct)))
+         } else if let Some((pct, "%")) = parse_arg_value(first) {
+            Some((parse_css_color(second)?, Some(pct)))
+         } else {
+            None
+         }
+      },
+      _ => None,
+   }
+}
+
+fn parse_color_mix(lower: &str) -> Option<Color> {
+   let inner = lower.strip_prefix("color-mix(")?.strip_suffix(')')?;
+   let parts = split_top_level_commas(inner);
+   if parts.len() != 3 || !parts[0].starts_with("in ") {
+      return None;
+   }
+   let (c1, p1) = parse_mix_component(parts[1])?;
+   let (c2, p2) = parse_mix_component(parts[2])?;
+   let (p1, p2) = match (p1, p2) {
+      (None, None) => (50.0, 50.0),
+      (Some(a), None) => (a.clamp(0.0, 100.0), (100.0 - a).clamp(0.0, 100.0)),
+      (None, Some(b)) => ((100.0 - b).clamp(0.0, 100.0), b.clamp(0.0, 100.0)),
+      (Some(a), Some(b)) => (a.max(0.0), b.max(0.0)),
+   };
+   let sum = p1 + p2;
+   if sum <= 0.0 || !sum.is_finite() {
+      return None;
+   }
+   let t = p2 / sum;
+   let mixed = c1.mix(c2, t);
+   if sum < 100.0 {
+      let scale = clamp01(sum / 100.0);
+      Some(mixed.with_alpha_f32((f32::from(mixed.a) / 255.0) * scale))
+   } else {
+      Some(mixed)
+   }
+}
+
 /// Parses `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb[a]()`, `hsl[a]()`,
-/// `transparent`, and common CSS named colors.
+/// `oklab()`, `oklch()`, `color-mix()`, `transparent`, and common CSS named
+/// colors.
 #[must_use]
 pub fn parse_css_color(raw: &str) -> Option<Color> {
    let lower = raw.trim().to_ascii_lowercase();
@@ -376,13 +668,7 @@ pub fn parse_css_color(raw: &str) -> Option<Color> {
    if lower.starts_with("hsl(") || lower.starts_with("hsla(") {
       let args = color_args(&lower)?;
       let (hue, unit) = args[0];
-      let turns = match unit {
-         "turn" => hue,
-         "grad" => hue / 400.0,
-         "rad" => hue / std::f32::consts::TAU,
-         "" | "deg" => hue / 360.0,
-         _ => return None,
-      };
+      let turns = angle_turns(hue, unit)?;
       let hsla = Hsla {
          h: turns.rem_euclid(1.0),
          s: clamp01(args[1].0 / 100.0),
@@ -390,6 +676,46 @@ pub fn parse_css_color(raw: &str) -> Option<Color> {
          a: clamp01(alpha_arg(&args)),
       };
       return Some(Color::from_hsla(hsla));
+   }
+   if lower.starts_with("oklab(") {
+      let args = color_args(&lower)?;
+      let l = if args[0].1 == "%" {
+         args[0].0 / 100.0
+      } else {
+         args[0].0
+      };
+      let ab = |(v, unit): (f32, &str)| if unit == "%" { v * 0.004 } else { v };
+      return Some(oklab_to_color(
+         clamp01(l),
+         ab(args[1]),
+         ab(args[2]),
+         alpha_arg(&args),
+      ));
+   }
+   if lower.starts_with("oklch(") {
+      let args = color_args(&lower)?;
+      let l = if args[0].1 == "%" {
+         args[0].0 / 100.0
+      } else {
+         args[0].0
+      };
+      let c = if args[1].1 == "%" {
+         args[1].0 * 0.004
+      } else {
+         args[1].0
+      }
+      .max(0.0);
+      let turns = angle_turns(args[2].0, args[2].1)?;
+      let rad = turns * std::f32::consts::TAU;
+      return Some(oklab_to_color(
+         clamp01(l),
+         c * rad.cos(),
+         c * rad.sin(),
+         alpha_arg(&args),
+      ));
+   }
+   if lower.starts_with("color-mix(") {
+      return parse_color_mix(&lower);
    }
    None
 }

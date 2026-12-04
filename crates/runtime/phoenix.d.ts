@@ -1094,19 +1094,27 @@ declare namespace Phoenix {
     id: string;
     name: string;
     description?: string;
+    version?: string;
+    source?: string;
     authors: string[];
     active: boolean;
+    enabled?: boolean;
   }
 
-  /// A theme sets `--bg-primary`, `--bg-secondary`, `--bg-tertiary`, `--bg-elevated`,
-  /// `--accent-color`, `--text-normal`, `--text-muted`, `--ui-border-color`, and `--radius-scale`
-  /// in a `.theme.css` or `.theme.json` file. Unloading the plugin that applied one brings back
-  /// Discord's colors.
+  /// A theme sets BetterDiscord CSS variables (`--bg-primary`, `--bg-secondary`,
+  /// `--bg-tertiary`, `--bg-elevated`, `--accent-color`, `--text-normal`, `--text-muted`,
+  /// `--ui-border-color`, `--font-primary`, `--font-code`, `--radius-scale`) or Discord Mana
+  /// tokens in a `.theme.css` or `.theme.json` file. Unloading a plugin that applied one brings
+  /// back Discord's colors.
   interface Themes {
     /// Whether this Discord build's renderer could be themed.
     supported(): boolean;
-    /// The `*.theme.css` files in the themes folder, by file name.
+    /// The `*.theme.css` and `*.theme.json` files in the themes folder, by file name.
     list(): InstalledTheme[];
+    /// Enabled theme file names in stack order (bottom to top).
+    enabled?(): string[];
+    /// Toggles one theme in the persisted multi-theme stack. Returns whether the stack is active.
+    setEnabled?(id: string, on: boolean): boolean;
     /// Applies a theme from `list()` and keeps it after a restart until `clear()`, `setCss()`, or
     /// unloading the plugin.
     apply(id: string): void;
@@ -1116,6 +1124,12 @@ declare namespace Phoenix {
     reload(): boolean;
     /// Returns the persisted quick-CSS overlay from `themes.json`.
     quickCss(): string;
+    /// Updates and persists the quick-CSS overlay in `themes.json`.
+    setQuickCss?(css: string): void;
+    /// Downloads a `.theme.css` or `.theme.json` from an `https://` URL and enables it.
+    installUrl?(url: string): string;
+    /// Deletes a theme file from the themes folder.
+    remove?(id: string): void;
     clear(): void;
     openThemesDir(): void;
   }

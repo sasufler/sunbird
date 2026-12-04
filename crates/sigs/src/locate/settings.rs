@@ -262,7 +262,7 @@ pub struct SidebarGroup {
    pub after:     usize,
    pub kind:      usize,
    pub separator: u32,
-   pub icons:     [u16; 4],
+   pub icons:     [u16; 5],
 }
 
 pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
@@ -320,13 +320,22 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
       .filter(|value| *value < 32)
       .and_then(|value| u32::try_from(value).ok())
       .ok_or("sidebar category separator not found")?;
+   let theme_icon = ["PaintPalette", "PaintbrushThick", "PaintBrush", "Sparkles"]
+      .into_iter()
+      .find_map(|name| mana_icon(ix, name).ok())
+      .unwrap_or(rows.gear);
    Ok(SidebarGroup {
       heading,
       after,
       kind,
       separator,
-      icons: ["Settings", "PuzzlePiece", "Globe", "Download"]
-         .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
+      icons: [
+         mana_icon(ix, "Settings").unwrap_or(rows.gear),
+         mana_icon(ix, "PuzzlePiece").unwrap_or(rows.gear),
+         theme_icon,
+         mana_icon(ix, "Globe").unwrap_or(rows.gear),
+         mana_icon(ix, "Download").unwrap_or(rows.gear),
+      ],
    })
 }
 

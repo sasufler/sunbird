@@ -160,6 +160,11 @@ trait DesktopHost {
       None
    }
 
+   /// Asks for a `.theme.css` / `.theme.json` file with the native picker.
+   fn pick_theme_path() -> Option<PathBuf> {
+      None
+   }
+
    fn notify(_title: &str, _body: &str) {}
 
    /// Starts the tray and hotkeys after [`config`] is set.
@@ -262,14 +267,25 @@ pub fn copy(text: &str) -> Result<(), Error> {
    Os::copy(text)
 }
 
+fn read_picked_file(path: Option<PathBuf>) -> Option<(String, Vec<u8>)> {
+   let path = path?;
+   let name = path.file_name()?.to_string_lossy().into_owned();
+   let bytes = std::fs::read(&path).ok()?;
+   Some((name, bytes))
+}
+
 /// Opens the native OS file picker for choosing a `.js` plugin bundle to
 /// install (`(file_name, bytes)`).
 #[must_use]
 pub fn pick_js_file() -> Option<(String, Vec<u8>)> {
-   let path = Os::pick_js_path()?;
-   let name = path.file_name()?.to_string_lossy().into_owned();
-   let bytes = std::fs::read(&path).ok()?;
-   Some((name, bytes))
+   read_picked_file(Os::pick_js_path())
+}
+
+/// Opens the native OS file picker for choosing a `.theme.css` or
+/// `.theme.json` file to install (`(file_name, bytes)`).
+#[must_use]
+pub fn pick_theme_file() -> Option<(String, Vec<u8>)> {
+   read_picked_file(Os::pick_theme_path())
 }
 
 /// Opens `url` in the system's default browser / handler.

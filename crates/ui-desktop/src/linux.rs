@@ -118,6 +118,30 @@ const fn platform(message: String) -> Error {
    Error::Platform { message }
 }
 
+fn pick_file_path(
+   zenity_title: &str,
+   zenity_filter: &str,
+   kdialog_title: &str,
+   kdialog_filter: &str,
+) -> Option<PathBuf> {
+   let mut zenity = Command::new("zenity");
+   zenity.args([
+      "--file-selection",
+      zenity_title,
+      zenity_filter,
+      "--file-filter=All Files | *",
+   ]);
+   let mut kdialog = Command::new("kdialog");
+   kdialog.args(["--title", kdialog_title, "--getopenfilename", ".", kdialog_filter]);
+   // The first dialog that starts decides; a cancel there is final.
+   let output = [zenity, kdialog]
+      .into_iter()
+      .find_map(|mut dialog| dialog.stderr(Stdio::null()).output().ok())?;
+   let path = String::from_utf8(output.stdout).ok()?;
+   let path = path.trim_end_matches('\n');
+   (output.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
+}
+
 pub struct Host;
 
 impl DesktopHost for Host {
@@ -210,28 +234,21 @@ impl DesktopHost for Host {
    }
 
    fn pick_js_path() -> Option<PathBuf> {
-      let mut zenity = Command::new("zenity");
-      zenity.args([
-         "--file-selection",
+      pick_file_path(
          "--title=Install Sunbird Plugin (.js)",
          "--file-filter=JavaScript Plugins | *.js",
-         "--file-filter=All Files | *",
-      ]);
-      let mut kdialog = Command::new("kdialog");
-      kdialog.args([
-         "--title",
          "Install Sunbird Plugin (.js)",
-         "--getopenfilename",
-         ".",
          "*.js|JavaScript Plugins",
-      ]);
-      // The first dialog that starts decides; a cancel there is final.
-      let output = [zenity, kdialog]
-         .into_iter()
-         .find_map(|mut dialog| dialog.stderr(Stdio::null()).output().ok())?;
-      let path = String::from_utf8(output.stdout).ok()?;
-      let path = path.trim_end_matches('\n');
-      (output.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
+      )
+   }
+
+   fn pick_theme_path() -> Option<PathBuf> {
+      pick_file_path(
+         "--title=Install Sunbird Theme (.theme.css / .theme.json)",
+         "--file-filter=Discord Themes | *.theme.css *.theme.json *.css",
+         "Install Sunbird Theme (.theme.css / .theme.json)",
+         "*.theme.css *.theme.json *.css|Discord Themes",
+      )
    }
 
    fn notify(title: &str, body: &str) {

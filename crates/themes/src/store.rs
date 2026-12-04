@@ -24,8 +24,89 @@ use crate::{
 pub struct ThemeConfig {
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub active:    Option<String>,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub enabled:   Vec<String>,
    #[serde(default, skip_serializing_if = "String::is_empty")]
    pub quick_css: String,
+}
+
+impl ThemeConfig {
+   /// Returns enabled theme filenames in stack order (bottom to top), migrating
+   /// legacy single-`active` configs automatically.
+   #[must_use]
+   pub fn enabled_themes(&self) -> Vec<String> {
+      if !self.enabled.is_empty() {
+         let mut out = Vec::with_capacity(self.enabled.len());
+         for file in &self.enabled {
+            if !out.iter().any(|seen| seen == file) {
+               out.push(file.clone());
+            }
+         }
+         return out;
+      }
+      self.active.iter().cloned().collect()
+   }
+
+   #[must_use]
+   pub fn is_enabled(&self, file: &str) -> bool {
+      self.enabled_themes().iter().any(|item| item == file)
+   }
+
+   /// Enables or disables `file` in the theme stack, returning whether the
+   /// stack changed.
+   pub fn set_enabled(&mut self, file: &str, on: bool) -> bool {
+      let mut list = self.enabled_themes();
+      let had = list.iter().any(|item| item == file);
+      if on == had && !self.enabled.is_empty() {
+         return false;
+      }
+      if on {
+         if !had {
+            list.push(file.to_owned());
+         }
+      } else {
+         list.retain(|item| item != file);
+      }
+      let changed = list != self.enabled || (on && self.active.as_deref() != Some(file));
+      self.enabled = list;
+      self.active = self.enabled.last().cloned();
+      changed
+   }
+
+   /// Moves an enabled theme by `delta` (`-1` earlier/lower, `+1` later/higher
+   /// priority), returning whether the order changed.
+   pub fn move_theme(&mut self, file: &str, delta: isize) -> bool {
+      let mut list = self.enabled_themes();
+      let Some(pos) = list.iter().position(|item| item == file) else {
+         return false;
+      };
+      let max_idx = list.len().saturating_sub(1);
+      let next = if delta < 0 {
+         pos.saturating_sub(delta.unsigned_abs())
+      } else {
+         pos.saturating_add(delta.unsigned_abs()).min(max_idx)
+      };
+      if next == pos {
+         return false;
+      }
+      let item = list.remove(pos);
+      list.insert(next, item);
+      self.enabled = list;
+      self.active = self.enabled.last().cloned();
+      true
+   }
+
+   /// Replaces the stack with a single active theme (or clears all enabled
+   /// themes when `None`), preserving `quick_css`.
+   pub fn set_single_active(&mut self, file: Option<String>) {
+      if let Some(file) = file {
+         self.enabled = vec![file.clone()];
+         self.active = Some(file);
+      } else {
+         self.enabled.clear();
+         self.active = None;
+      }
+   }
 }
 
 /// One installed `.theme.css` or `.theme.json` file discovered in `themes/`.
@@ -57,6 +138,122 @@ pub fn valid_theme_file(file: &str) -> bool {
       return false;
    }
    strip_theme_ext(file).is_some_and(|stem| !stem.is_empty())
+}
+
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+   s.len() >= suffix.len()
+      && s
+         .get(s.len() - suffix.len()..)
+         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+fn split_theme_ext(leaf: &str) -> (&str, &str) {
+   for (raw_ext, target_ext) in [
+      (".theme.json", ".theme.json"),
+      (".theme.css", ".theme.css"),
+      (".json", ".theme.json"),
+      (".css", ".theme.css"),
+   ] {
+      if ends_with_ci(leaf, raw_ext) {
+         return (&leaf[..leaf.len() - raw_ext.len()], target_ext);
+      }
+   }
+   (leaf, ".theme.css")
+}
+
+/// Sanitizes a raw filename, URL leaf, or theme title into a safe
+/// single-segment `.theme.css` or `.theme.json` filename.
+#[must_use]
+pub fn sanitize_theme_filename(raw: &str) -> Option<String> {
+   let leaf = raw
+      .split(['/', '\\'])
+      .rfind(|seg| !seg.is_empty())
+      .unwrap_or(raw)
+      .split(['?', '#'])
+      .next()
+      .unwrap_or("")
+      .trim();
+   if leaf.is_empty() {
+      return None;
+   }
+   let (stem, ext) = split_theme_ext(leaf);
+   let mut clean_stem = String::with_capacity(stem.len());
+   let mut prev_dash = false;
+   for ch in stem.chars() {
+      if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+         clean_stem.push(ch);
+         prev_dash = false;
+      } else if !prev_dash && !clean_stem.is_empty() {
+         clean_stem.push('-');
+         prev_dash = true;
+      }
+   }
+   let trimmed = clean_stem.trim_matches(['.', '-']);
+   if trimmed.is_empty() || trimmed.contains("..") {
+      return None;
+   }
+   let file = format!("{trimmed}{ext}");
+   valid_theme_file(&file).then_some(file)
+}
+
+/// Atomically writes `content` into a validated theme file inside `dir`,
+/// guarding against path traversal and symlinks escaping `dir`.
+pub fn write_contained_theme(dir: &Path, file: &str, content: &str) -> Result<(), String> {
+   use std::io::Write as _;
+
+   if !valid_theme_file(file) {
+      return Err(format!("invalid theme file {file}"));
+   }
+   fs::create_dir_all(dir).map_err(|err| format!("creating themes dir: {err}"))?;
+   let canonical_dir =
+      fs::canonicalize(dir).map_err(|err| format!("reading themes dir: {err}"))?;
+   let dest = canonical_dir.join(file);
+   if let Ok(meta) = fs::symlink_metadata(&dest) {
+      if meta.file_type().is_symlink() {
+         let canonical_file =
+            fs::canonicalize(&dest).map_err(|err| format!("resolving {file}: {err}"))?;
+         if !canonical_file.starts_with(&canonical_dir) {
+            return Err(format!("invalid theme file {file}"));
+         }
+      } else if !meta.is_file() {
+         return Err(format!("invalid theme file {file}"));
+      }
+   }
+   let stamp = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+   let tmp = canonical_dir.join(format!(".{file}.{}.{stamp}.tmp", std::process::id()));
+   let write_res = (|| -> io::Result<()> {
+      let mut handle = fs::File::create(&tmp)?;
+      handle.write_all(content.as_bytes())?;
+      handle.sync_all()?;
+      Ok(())
+   })();
+   if let Err(err) = write_res {
+      let _ = fs::remove_file(&tmp);
+      return Err(format!("writing {file}: {err}"));
+   }
+   if let Err(err) = fs::rename(&tmp, &dest) {
+      let _ = fs::remove_file(&tmp);
+      return Err(format!("saving {file}: {err}"));
+   }
+   Ok(())
+}
+
+/// Deletes a validated theme file inside `dir`, guarding against symlink
+/// escapes.
+pub fn delete_contained_theme(dir: &Path, file: &str) -> Result<(), String> {
+   if !valid_theme_file(file) {
+      return Err(format!("invalid theme file {file}"));
+   }
+   let canonical_dir =
+      fs::canonicalize(dir).map_err(|err| format!("reading themes dir: {err}"))?;
+   let canonical_file =
+      fs::canonicalize(dir.join(file)).map_err(|_| format!("no theme {file}"))?;
+   if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
+      return Err(format!("no theme {file}"));
+   }
+   fs::remove_file(&canonical_file).map_err(|err| format!("deleting {file}: {err}"))
 }
 
 /// Reads a validated theme file inside `dir`, canonicalizing both `dir` and
@@ -158,26 +355,61 @@ pub fn save_config(path: &Path, config: &ThemeConfig) -> io::Result<()> {
    Ok(())
 }
 
-/// Loads the active theme from `themes_dir` and layers `config.quick_css` on
-/// top if non-empty. Returns `None` when neither produces any active overrides.
-#[must_use]
-pub fn load_active_spec(themes_dir: &Path, config: &ThemeConfig) -> Option<ThemeSpec> {
-   let base = config
-      .active
-      .as_deref()
-      .and_then(|file| {
-         let raw = read_contained_theme(themes_dir, file).ok()?;
-         ThemeSpec::parse_file(file, &raw).ok()
+/// Loads and merges every enabled theme in stack order and layers `quick_css`.
+///
+/// Resolves `@import` rules via `fetch` and returns `None` when nothing
+/// produces active overrides or `@import` targets.
+pub fn load_active_stack_with_imports<F>(
+   themes_dir: &Path,
+   config: &ThemeConfig,
+   mut fetch: F,
+) -> Option<ThemeSpec>
+where
+   F: FnMut(&str) -> Option<String>,
+{
+   let mut combined: Option<ThemeSpec> = None;
+   for file in config.enabled_themes() {
+      let Ok(raw) = read_contained_theme(themes_dir, &file) else {
+         continue;
+      };
+      let Ok(spec) = ThemeSpec::parse_file_with_imports(&file, &raw, &mut fetch) else {
+         continue;
+      };
+      combined = Some(match combined {
+         Some(acc) => acc.merge(&spec),
+         None => spec,
       });
+   }
    let quick = (!config.quick_css.trim().is_empty())
-      .then(|| ThemeSpec::parse_css(&config.quick_css));
-   let combined = match (base, quick) {
+      .then(|| ThemeSpec::parse_css_with_imports(&config.quick_css, &mut fetch));
+   let merged = match (combined, quick) {
       (Some(base), Some(quick)) => base.merge(&quick),
       (Some(base), None) => base,
       (None, Some(quick)) => quick,
       (None, None) => return None,
    };
-   combined.is_active().then_some(combined)
+   (merged.is_active() || !merged.imports.is_empty()).then_some(merged)
+}
+
+/// Loads all enabled themes from `themes_dir` and layers `config.quick_css` on
+/// top if non-empty, resolving `@import` rules via `fetch`. Returns `None`
+/// when nothing produces active overrides.
+pub fn load_active_spec_with_imports<F>(
+   themes_dir: &Path,
+   config: &ThemeConfig,
+   fetch: F,
+) -> Option<ThemeSpec>
+where
+   F: FnMut(&str) -> Option<String>,
+{
+   load_active_stack_with_imports(themes_dir, config, fetch).filter(ThemeSpec::is_active)
+}
+
+/// Loads the active themes from `themes_dir` and layers `config.quick_css` on
+/// top if non-empty. Returns `None` when neither produces any active overrides.
+#[must_use]
+pub fn load_active_spec(themes_dir: &Path, config: &ThemeConfig) -> Option<ThemeSpec> {
+   load_active_spec_with_imports(themes_dir, config, |_| None)
 }
 
 #[cfg(test)]
@@ -356,6 +588,7 @@ mod tests {
       let cfg_path = dir.join("themes.json");
       let mut cfg = ThemeConfig {
          active:    Some("dracula.theme.css".to_owned()),
+         enabled:   Vec::new(),
          quick_css: "--accent-color: #bd93f9;".to_owned(),
       };
       save_config(&cfg_path, &cfg).expect("save");
@@ -480,5 +713,168 @@ mod tests {
       let t0 = std::time::Instant::now();
       let _ = ThemeSpec::parse_css(&nested);
       assert!(t0.elapsed().as_millis() < 200);
+   }
+
+   #[test]
+   fn resolves_imports_cascade_cycles_and_betterdiscord_meta() {
+      let main_css = r#"
+         /**
+          * @name Midnight BD
+          * @author refact0r
+          * @version 2.1.0
+          * @description A dark customizable theme.
+          * @source https://github.com/refact0r/midnight-discord
+          * @website https://refact0r.dev
+          * @invite abc123
+          * @donate https://ko-fi.com/refact0r
+          * @authorId 123456789
+          * @updateUrl https://example.com/midnight.theme.css
+          */
+         @import url("https://example.com/base.css");
+         @import "https://example.com/cycle-a.css";
+         :root, .theme-amoled {
+            --bg-primary: #0f111a;
+            --font-primary: "Inter", "gg sans", sans-serif;
+            --font-code: 'JetBrains Mono', monospace;
+         }
+      "#;
+
+      let spec = ThemeSpec::parse_css_with_imports(main_css, |url| {
+         match url {
+            "https://example.com/base.css" => {
+               Some(
+                  ":root { --bg-primary: #222222; --accent-color: #82aaff; --online-color: #23a55a; }"
+                     .to_owned(),
+               )
+            },
+            "https://example.com/cycle-a.css" => {
+               Some("@import url(\"https://example.com/cycle-b.css\");\n:root { --text-1: #eef1f8; }".to_owned())
+            },
+            "https://example.com/cycle-b.css" => {
+               Some("@import url(\"https://example.com/cycle-a.css\");".to_owned())
+            },
+            _ => None,
+         }
+      });
+
+      assert_eq!(spec.meta.name, "Midnight BD");
+      assert_eq!(
+         spec.meta.website.as_deref(),
+         Some("https://refact0r.dev")
+      );
+      assert_eq!(
+         spec.meta.source.as_deref(),
+         Some("https://github.com/refact0r/midnight-discord")
+      );
+      assert_eq!(spec.meta.invite.as_deref(), Some("abc123"));
+      assert_eq!(spec.meta.author_id.as_deref(), Some("123456789"));
+      assert_eq!(
+         spec.meta.update_url.as_deref(),
+         Some("https://example.com/midnight.theme.css")
+      );
+      assert!(spec.imports.contains(&"https://example.com/base.css".to_owned()));
+
+      let palette = spec.resolve(ThemeMode::Dark);
+      // Child rule `--bg-primary: #0f111a` overrides imported `#222222`.
+      assert_eq!(
+         palette.tokens.get("background-base-low"),
+         Some(&Color::rgb(0x0f, 0x11, 0x1a))
+      );
+      // Imported accent & status tokens still apply.
+      assert_eq!(
+         palette.tokens.get("background-brand"),
+         Some(&Color::rgb(0x82, 0xaa, 0xff))
+      );
+      assert_eq!(
+         palette.tokens.get("status-positive"),
+         Some(&Color::rgb(0x23, 0xa5, 0x5a))
+      );
+      assert_eq!(
+         palette.tokens.get("text-default"),
+         Some(&Color::rgb(0xee, 0xf1, 0xf8))
+      );
+      assert_eq!(palette.font_primary.as_deref(), Some("Inter"));
+      assert_eq!(palette.font_code.as_deref(), Some("JetBrains Mono"));
+   }
+
+   #[test]
+   fn parses_modern_css_color_functions_and_calc() {
+      let calc_hsl = parse_css_color("hsl(calc(120deg * 2), calc(50% + 50%), 50%)").expect("hsl");
+      assert_eq!(calc_hsl, Color::rgb(0, 0, 255));
+
+      let oklab = parse_css_color("oklab(0.627955 0.224863 0.125846)").expect("oklab");
+      assert!(oklab.r > 240 && oklab.g < 20 && oklab.b < 20);
+
+      let oklch = parse_css_color("oklch(65% 0.2 145deg / 50%)").expect("oklch");
+      assert_eq!(oklch.a, 128);
+      assert!(oklch.g > oklch.r && oklch.g > oklch.b);
+
+      let mixed = parse_css_color("color-mix(in srgb, #ff0000 25%, #0000ff)").expect("mix");
+      assert_eq!(mixed, Color::rgb(64, 0, 191));
+   }
+
+   #[test]
+   fn stacks_multiple_themes_and_manages_contained_files() {
+      assert_eq!(
+         sanitize_theme_filename("https://example.com/Midnight Theme.css?raw=1"),
+         Some("Midnight-Theme.theme.css".to_owned())
+      );
+      assert_eq!(
+         sanitize_theme_filename("../../evil.theme.css"),
+         Some("evil.theme.css".to_owned())
+      );
+      assert_eq!(sanitize_theme_filename("..."), None);
+
+      let dir = temp_dir("stack");
+      let themes_dir = dir.join("themes");
+      write_contained_theme(
+         &themes_dir,
+         "base.theme.css",
+         ":root { --bg-primary: #111111; --accent-color: #ff0000; }",
+      )
+      .expect("write base");
+      write_contained_theme(
+         &themes_dir,
+         "overlay.theme.css",
+         ":root { --accent-color: #00ff00; }",
+      )
+      .expect("write overlay");
+
+      let mut cfg = ThemeConfig {
+         active:    Some("base.theme.css".to_owned()),
+         enabled:   Vec::new(),
+         quick_css: String::new(),
+      };
+      assert!(cfg.set_enabled("overlay.theme.css", true));
+      assert_eq!(
+         cfg.enabled_themes(),
+         vec!["base.theme.css".to_owned(), "overlay.theme.css".to_owned()]
+      );
+
+      let stacked = load_active_spec(&themes_dir, &cfg)
+         .expect("stacked")
+         .resolve(ThemeMode::Dark);
+      assert_eq!(
+         stacked.tokens.get("background-base-low"),
+         Some(&Color::rgb(0x11, 0x11, 0x11))
+      );
+      assert_eq!(
+         stacked.tokens.get("background-brand"),
+         Some(&Color::rgb(0x00, 0xff, 0x00))
+      );
+
+      // Reorder so base sits on top of overlay.
+      assert!(cfg.move_theme("base.theme.css", 1));
+      let reordered = load_active_spec(&themes_dir, &cfg)
+         .expect("reordered")
+         .resolve(ThemeMode::Dark);
+      assert_eq!(
+         reordered.tokens.get("background-brand"),
+         Some(&Color::rgb(0xff, 0x00, 0x00))
+      );
+
+      delete_contained_theme(&themes_dir, "overlay.theme.css").expect("delete");
+      assert_eq!(list_themes(&themes_dir).len(), 1);
+      let _ = fs::remove_dir_all(&dir);
    }
 }
