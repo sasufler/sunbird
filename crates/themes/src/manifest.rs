@@ -40,6 +40,10 @@ pub struct ThemeManifest {
    pub light_tokens: BTreeMap<String, String>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub radius_scale: Option<f32>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub font_primary: Option<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub font_code:    Option<String>,
 }
 
 fn normalize_map(input: BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -61,17 +65,21 @@ impl From<ThemeManifest> for ThemeSpec {
    fn from(manifest: ThemeManifest) -> Self {
       Self {
          meta:         ThemeMeta {
-            name:        manifest.name,
+            name: manifest.name,
             description: manifest.description,
-            author:      manifest.author,
-            version:     manifest.version,
-            source:      manifest.source,
-            mode:        manifest.mode,
+            author: manifest.author,
+            version: manifest.version,
+            source: manifest.source,
+            mode: manifest.mode,
+            ..ThemeMeta::default()
          },
+         imports:      Vec::new(),
          root:         normalize_map(manifest.tokens),
          dark:         normalize_map(manifest.dark_tokens),
          light:        normalize_map(manifest.light_tokens),
          radius_scale: manifest.radius_scale.filter(|v| (0.0..=2.5).contains(v)),
+         font_primary: manifest.font_primary,
+         font_code:    manifest.font_code,
       }
    }
 }

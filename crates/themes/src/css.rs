@@ -34,17 +34,29 @@ pub struct ThemeMeta {
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub source:      Option<String>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub website:     Option<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub invite:      Option<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub donate:      Option<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub author_id:   Option<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub update_url:  Option<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
    pub mode:        Option<ThemeMode>,
 }
 
-/// Raw custom properties extracted from a `.theme.css` stylesheet, split by
-/// `:root` vs `.theme-dark` vs `.theme-light` selector blocks.
+/// Raw custom properties and top-level `@import` targets extracted from a
+/// `.theme.css` stylesheet, split by `:root` vs `.theme-dark` vs
+/// `.theme-light` selector blocks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedCss {
-   pub meta:  ThemeMeta,
-   pub root:  BTreeMap<String, String>,
-   pub dark:  BTreeMap<String, String>,
-   pub light: BTreeMap<String, String>,
+   pub meta:    ThemeMeta,
+   pub imports: Vec<String>,
+   pub root:    BTreeMap<String, String>,
+   pub dark:    BTreeMap<String, String>,
+   pub light:   BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,8 +80,22 @@ fn is_global_token(token: &str) -> bool {
          | ".theme-light"
          | ".theme-darker"
          | ".theme-midnight"
+         | ".theme-amoled"
+         | ".theme-onyx"
+         | ".theme-ash"
          | ".visual-refresh"
          | ".app-focused"
+         | ".platform-win"
+         | ".platform-osx"
+         | ".platform-linux"
+         | ".custom-theme-background"
+   )
+}
+
+fn is_dark_token(token: &str) -> bool {
+   matches!(
+      token,
+      ".theme-dark" | ".theme-darker" | ".theme-midnight" | ".theme-amoled" | ".theme-onyx" | ".theme-ash"
    )
 }
 
@@ -100,7 +126,7 @@ fn classify_single_selector(selector: &str) -> Option<Scope> {
             if !is_global_token(tok) {
                return None;
             }
-            has_dark |= matches!(tok, ".theme-dark" | ".theme-darker" | ".theme-midnight");
+            has_dark |= is_dark_token(tok);
             has_light |= tok == ".theme-light";
             start = i;
          }
@@ -109,7 +135,7 @@ fn classify_single_selector(selector: &str) -> Option<Scope> {
       if !is_global_token(last) {
          return None;
       }
-      has_dark |= matches!(last, ".theme-dark" | ".theme-darker" | ".theme-midnight");
+      has_dark |= is_dark_token(last);
       has_light |= last == ".theme-light";
       any_token = true;
    }
@@ -177,9 +203,19 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
             },
             "author" if meta.author.is_none() => meta.author = Some(value.to_owned()),
             "version" if meta.version.is_none() => meta.version = Some(value.to_owned()),
-            "source" | "website" if meta.source.is_none() => {
-               meta.source = Some(value.to_owned());
+            "source" if meta.source.is_none() => meta.source = Some(value.to_owned()),
+            "website" => {
+               if meta.website.is_none() {
+                  meta.website = Some(value.to_owned());
+               }
+               if meta.source.is_none() {
+                  meta.source = Some(value.to_owned());
+               }
             },
+            "invite" if meta.invite.is_none() => meta.invite = Some(value.to_owned()),
+            "donate" if meta.donate.is_none() => meta.donate = Some(value.to_owned()),
+            "authorid" if meta.author_id.is_none() => meta.author_id = Some(value.to_owned()),
+            "updateurl" if meta.update_url.is_none() => meta.update_url = Some(value.to_owned()),
             "mode" if meta.mode.is_none() => {
                meta.mode = match value.to_ascii_lowercase().as_str() {
                   "dark" => Some(ThemeMode::Dark),
@@ -324,6 +360,44 @@ pub fn parse_css(css: &str) -> ParsedCss {
    parsed
 }
 
+fn extract_import_url(stmt: &str) -> Option<String> {
+   let trimmed = stmt.trim();
+   let prefix = trimmed.get(..7)?;
+   if !prefix.eq_ignore_ascii_case("@import") {
+      return None;
+   }
+   let rest = trimmed[7..].trim_start();
+   if rest.is_empty() {
+      return None;
+   }
+   let url = if let Some(after_url) = rest
+      .get(..4)
+      .filter(|p| p.eq_ignore_ascii_case("url("))
+      .map(|_| &rest[4..])
+   {
+      let (inner, _) = split_balanced_paren(after_url)?;
+      let inner = inner.trim();
+      strip_matching_quotes(inner)
+   } else if let Some(quote) = rest.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') {
+      let after = &rest[1..];
+      let end = after.find(char::from(quote))?;
+      &after[..end]
+   } else {
+      return None;
+   };
+   let clean = url.trim();
+   (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+   let bytes = s.as_bytes();
+   if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0] {
+      &s[1..s.len() - 1]
+   } else {
+      s
+   }
+}
+
 fn parse_blocks(
    clean: &str,
    depth: usize,
@@ -356,8 +430,16 @@ fn parse_blocks(
                b'(' => paren += 1,
                b')' => paren = paren.saturating_sub(1),
                // Skip top-level semicolon-terminated statements (`@import`,
-               // `@charset`, etc.) so they never swallow the next selector.
-               b';' if paren == 0 => sel_start = pos + 1,
+               // `@charset`, etc.) so they never swallow the next selector,
+               // while collecting top-level `@import` URLs.
+               b';' if paren == 0 => {
+                  if depth == 0
+                     && let Some(url) = extract_import_url(&clean[sel_start..pos])
+                  {
+                     parsed.imports.push(url);
+                  }
+                  sel_start = pos + 1;
+               },
                b'{' => break,
                _ => {},
             }

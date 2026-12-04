@@ -1,6 +1,9 @@
 //! Normalized [`ThemeSpec`] and mode-resolved [`ResolvedPalette`].
 
-use std::collections::BTreeMap;
+use std::collections::{
+   BTreeMap,
+   HashSet,
+};
 
 use crate::{
    aliases::build_token_map,
@@ -17,15 +20,21 @@ use crate::{
    manifest::ThemeManifest,
 };
 
+const MAX_IMPORT_DEPTH: usize = 4;
+const MAX_IMPORTS: usize = 16;
+
 /// Platform-agnostic theme specification before resolving against Discord's
 /// current dark/light mode.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThemeSpec {
    pub meta:         ThemeMeta,
+   pub imports:      Vec<String>,
    pub root:         BTreeMap<String, String>,
    pub dark:         BTreeMap<String, String>,
    pub light:        BTreeMap<String, String>,
    pub radius_scale: Option<f32>,
+   pub font_primary: Option<String>,
+   pub font_code:    Option<String>,
 }
 
 /// Fully resolved token table and controls for a concrete [`ThemeMode`].
@@ -34,13 +43,18 @@ pub struct ResolvedPalette {
    pub mode:         ThemeMode,
    pub tokens:       BTreeMap<String, Color>,
    pub radius_scale: Option<f32>,
+   pub font_primary: Option<String>,
+   pub font_code:    Option<String>,
 }
 
 impl ResolvedPalette {
    #[must_use]
    #[allow(clippy::missing_const_for_fn)] // BTreeMap::is_empty is not const on stable
    pub fn is_active(&self) -> bool {
-      !self.tokens.is_empty() || self.radius_scale.is_some()
+      !self.tokens.is_empty()
+         || self.radius_scale.is_some()
+         || self.font_primary.is_some()
+         || self.font_code.is_some()
    }
 }
 
@@ -54,19 +68,127 @@ fn extract_radius_scale(vars: &BTreeMap<String, String>) -> Option<f32> {
    parse_float(vars.get("--radius-scale").map(String::as_str), 0.0..=2.5)
 }
 
+fn is_generic_or_default_font(name: &str) -> bool {
+   matches!(
+      name.to_ascii_lowercase().as_str(),
+      "" | "gg sans"
+         | "abc ginto"
+         | "abc ginto nord"
+         | "gg sans mono"
+         | "sans-serif"
+         | "serif"
+         | "monospace"
+         | "system-ui"
+         | "ui-sans-serif"
+         | "ui-monospace"
+         | "cursive"
+         | "fantasy"
+         | "emoji"
+         | "math"
+         | "fangsong"
+         | "inherit"
+         | "initial"
+         | "unset"
+   )
+}
+
+fn extract_font_family(raw: Option<&str>) -> Option<String> {
+   let raw = raw?;
+   for part in raw.split(',') {
+      let cleaned = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+      if !is_generic_or_default_font(cleaned) {
+         return Some(cleaned.to_owned());
+      }
+   }
+   None
+}
+
+fn spec_from_parsed(parsed: crate::css::ParsedCss) -> ThemeSpec {
+   let radius_scale = extract_radius_scale(&parsed.root);
+   let font_primary = extract_font_family(
+      parsed
+         .root
+         .get("--font-primary")
+         .or_else(|| parsed.root.get("--font-display"))
+         .map(String::as_str),
+   );
+   let font_code = extract_font_family(parsed.root.get("--font-code").map(String::as_str));
+   ThemeSpec {
+      meta: parsed.meta,
+      imports: parsed.imports,
+      root: parsed.root,
+      dark: parsed.dark,
+      light: parsed.light,
+      radius_scale,
+      font_primary,
+      font_code,
+   }
+}
+
+struct ImportResolver<'a, F> {
+   fetch:     &'a mut F,
+   visited:   HashSet<String>,
+   collected: Vec<String>,
+   count:     usize,
+}
+
+impl<F: FnMut(&str) -> Option<String>> ImportResolver<'_, F> {
+   fn expand(&mut self, css: &str, depth: usize) -> ThemeSpec {
+      let parsed = parse_css(css);
+      let top = spec_from_parsed(parsed);
+      if depth >= MAX_IMPORT_DEPTH || top.imports.is_empty() {
+         return top;
+      }
+      let mut merged_imports: Option<ThemeSpec> = None;
+      for url in &top.imports {
+         if !self.collected.iter().any(|seen| seen == url) {
+            self.collected.push(url.clone());
+         }
+         if self.count >= MAX_IMPORTS || !self.visited.insert(url.clone()) {
+            continue;
+         }
+         self.count += 1;
+         if let Some(imported_css) = (self.fetch)(url) {
+            let child = self.expand(&imported_css, depth + 1);
+            merged_imports = Some(match merged_imports {
+               Some(acc) => acc.merge(&child),
+               None => child,
+            });
+         }
+      }
+      match merged_imports {
+         Some(base) => {
+            let mut combined = base.merge(&top);
+            combined.meta = top.meta;
+            combined
+         },
+         None => top,
+      }
+   }
+}
+
 impl ThemeSpec {
-   /// Parses a `.theme.css` stylesheet.
+   /// Parses a `.theme.css` stylesheet without resolving `@import`s.
    #[must_use]
    pub fn parse_css(css: &str) -> Self {
-      let parsed = parse_css(css);
-      let radius_scale = extract_radius_scale(&parsed.root);
-      Self {
-         meta: parsed.meta,
-         root: parsed.root,
-         dark: parsed.dark,
-         light: parsed.light,
-         radius_scale,
-      }
+      spec_from_parsed(parse_css(css))
+   }
+
+   /// Parses a `.theme.css` stylesheet, resolving `@import` rules via `fetch`
+   /// with cycle detection, depth limits, and total-import caps.
+   pub fn parse_css_with_imports<F>(css: &str, mut fetch: F) -> Self
+   where
+      F: FnMut(&str) -> Option<String>,
+   {
+      let mut resolver = ImportResolver {
+         fetch:     &mut fetch,
+         visited:   HashSet::new(),
+         collected: Vec::new(),
+         count:     0,
+      };
+      let mut spec = resolver.expand(css, 0);
+      spec.imports = resolver.collected;
+      spec
    }
 
    /// Parses a `.theme.json` manifest.
@@ -84,7 +206,24 @@ impl ThemeSpec {
       }
    }
 
-   /// Layers `overlay` (such as user quick-css) on top of `self`.
+   /// Parses `.theme.json` or `.theme.css`, resolving `@import`s on CSS files.
+   pub fn parse_file_with_imports<F>(
+      file_name: &str,
+      content: &str,
+      fetch: F,
+   ) -> Result<Self, String>
+   where
+      F: FnMut(&str) -> Option<String>,
+   {
+      if file_name.to_ascii_lowercase().ends_with(".theme.json") {
+         Self::parse_json(content).map_err(|err| format!("invalid theme json: {err}"))
+      } else {
+         Ok(Self::parse_css_with_imports(content, fetch))
+      }
+   }
+
+   /// Layers `overlay` (such as user quick-css or a stacked theme) on top of
+   /// `self`.
    #[must_use]
    pub fn merge(&self, overlay: &Self) -> Self {
       let mut out = self.clone();
@@ -93,6 +232,11 @@ impl ThemeSpec {
       }
       if overlay.meta.mode.is_some() {
          out.meta.mode = overlay.meta.mode;
+      }
+      for url in &overlay.imports {
+         if !out.imports.iter().any(|existing| existing == url) {
+            out.imports.push(url.clone());
+         }
       }
       out.root.extend(
          overlay
@@ -115,6 +259,12 @@ impl ThemeSpec {
       if overlay.radius_scale.is_some() {
          out.radius_scale = overlay.radius_scale;
       }
+      if overlay.font_primary.is_some() {
+         out.font_primary.clone_from(&overlay.font_primary);
+      }
+      if overlay.font_code.is_some() {
+         out.font_code.clone_from(&overlay.font_code);
+      }
       out
    }
 
@@ -132,11 +282,22 @@ impl ThemeSpec {
 
       let resolved_vars = resolve_all_vars(&raw);
       let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
+      let font_primary = extract_font_family(
+         resolved_vars
+            .get("--font-primary")
+            .or_else(|| resolved_vars.get("--font-display"))
+            .map(String::as_str),
+      )
+      .or_else(|| self.font_primary.clone());
+      let font_code = extract_font_family(resolved_vars.get("--font-code").map(String::as_str))
+         .or_else(|| self.font_code.clone());
       let tokens = build_token_map(&resolved_vars, mode);
       ResolvedPalette {
          mode,
          tokens,
          radius_scale,
+         font_primary,
+         font_code,
       }
    }
 
