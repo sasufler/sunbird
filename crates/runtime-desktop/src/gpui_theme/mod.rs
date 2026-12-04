@@ -42,6 +42,8 @@ pub struct ThemeFile {
    pub name:        String,
    pub description: Option<String>,
    pub author:      Option<String>,
+   pub version:     Option<String>,
+   pub source:      Option<String>,
 }
 
 /// `*.theme.css` and `*.theme.json` files in `dir`, named by their metadata.
@@ -55,6 +57,8 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
             name:        entry.meta.name,
             description: entry.meta.description,
             author:      entry.meta.author,
+            version:     entry.meta.version,
+            source:      entry.meta.source.or(entry.meta.website),
          }
       })
       .collect()

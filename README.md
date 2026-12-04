@@ -109,6 +109,15 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 
 </details>
 
+## Themes
+
+On Desktop Phoenix (Windows, Linux, and macOS), Sunbird supports BetterDiscord-style `.theme.css` and `.theme.json` themes under **User Settings → Themes**:
+
+- **Multi-theme stacking:** enable one or more themes from the `themes/` folder, reorder stack priority in a theme's info modal, and edit files with live hot-reload.
+- **Install & edit:** install themes from an `https://` URL (including GitHub `blob` links) or a local file, or write live overrides in **Custom CSS (QuickCSS)**.
+- **BetterDiscord compatibility:** parses `@name`, `@description`, `@author`, `@version`, `@source`, `@website`, `@invite`, `@donate`, `@authorId`, `@updateUrl`, and `@mode`; resolves local and `https://` `@import url(...)` chains (cached under `themes/.cache/`); evaluates `var()`, `calc()`, `rgb()`/`hsl()`/`oklab()`/`oklch()`/`color-mix()`; maps BetterDiscord, Vencord, Midnight, and Mana semantic variables; and applies `--radius-scale`, `--font-primary`, and `--font-code`.
+- **Native GPUI scope:** because Discord Phoenix renders natively in Rust with GPUI rather than an Electron DOM, global CSS variables, `@import` chains, color tokens, corner radii, and fonts apply natively, while arbitrary DOM element selectors (such as `.sidebar`) are ignored.
+
 ## Writing a plugin
 
 Start from [`plugins/example`](plugins/example/src/index.ts) for a tour of the API, or write one small bundle of your own. The plugin below adds a word count under long messages. It has two settings, and it changes the message only in this client; nothing extra is sent to Discord.

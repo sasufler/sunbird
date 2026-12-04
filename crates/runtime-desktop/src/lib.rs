@@ -1225,6 +1225,99 @@ impl Platform for Desktop {
          // A libdiscord command (`{"type": name, ...args}`) and its JSON reply,
          // for developing plugins. Like `/eval`, it acts as the account.
          ("POST", "/commands") => Some(command_route(&request.body)),
+         ("GET", "/themes") => {
+            #[derive(serde::Serialize)]
+            struct ThemeItem {
+               file:        String,
+               name:        String,
+               description: Option<String>,
+               author:      Option<String>,
+               version:     Option<String>,
+               source:      Option<String>,
+               enabled:     bool,
+            }
+            #[derive(serde::Serialize)]
+            struct ThemesReply {
+               supported:       bool,
+               enabled:         Vec<String>,
+               quick_css_bytes: usize,
+               themes:          Vec<ThemeItem>,
+            }
+            let themes = gpui_theme::list(&looks::themes_dir())
+               .into_iter()
+               .map(|theme| {
+                  let enabled = mana_theme::is_enabled(&theme.file);
+                  ThemeItem {
+                     file: theme.file,
+                     name: theme.name,
+                     description: theme.description,
+                     author: theme.author,
+                     version: theme.version,
+                     source: theme.source,
+                     enabled,
+                  }
+               })
+               .collect();
+            Some(remote::ok_json(&ThemesReply {
+               supported: mana_theme::is_supported(),
+               enabled: mana_theme::enabled_files(),
+               quick_css_bytes: mana_theme::quick_css().len(),
+               themes,
+            }))
+         },
+         ("POST", "/themes/toggle") => {
+            #[derive(serde::Deserialize)]
+            struct ToggleBody {
+               file:    String,
+               enabled: bool,
+            }
+            #[derive(serde::Serialize)]
+            struct ToggleReply {
+               active: bool,
+            }
+            if !mana_theme::is_supported() {
+               return Some(remote::err(
+                  "503 Service Unavailable",
+                  "themes are not supported on this build",
+               ));
+            }
+            let Ok(parsed) = serde_json::from_slice::<ToggleBody>(&request.body) else {
+               return Some(remote::err(
+                  "400 Bad Request",
+                  "expected JSON body {\"file\": \"...\", \"enabled\": true}",
+               ));
+            };
+            match mana_theme::toggle_file(&looks::themes_dir(), &parsed.file, parsed.enabled) {
+               Ok(active) => Some(remote::ok_json(&ToggleReply { active })),
+               Err(err) => Some(remote::err("400 Bad Request", &err)),
+            }
+         },
+         ("POST", "/themes/install") => {
+            #[derive(serde::Deserialize)]
+            struct InstallBody {
+               url: String,
+            }
+            #[derive(serde::Serialize)]
+            struct InstallReply {
+               file: String,
+            }
+            if !mana_theme::is_supported() {
+               return Some(remote::err(
+                  "503 Service Unavailable",
+                  "themes are not supported on this build",
+               ));
+            }
+            let Ok(parsed) = serde_json::from_slice::<InstallBody>(&request.body) else {
+               return Some(remote::err(
+                  "400 Bad Request",
+                  "expected JSON body {\"url\": \"https://...\"}",
+               ));
+            };
+            match mana_theme::install_theme_url(&looks::themes_dir(), &parsed.url) {
+               Ok(file) => Some(remote::ok_json(&InstallReply { file })),
+               Err(err) => Some(remote::err("400 Bad Request", &err)),
+            }
+         },
          ("GET", "/themes/tokens") => {
             let names = remote::query_param(&request.query, "names").and_then(|raw| {
                let list: Vec<String> = raw
@@ -1305,11 +1398,12 @@ impl Platform for Desktop {
    fn routes(&self) -> &'static str {
       if cfg!(all(target_os = "macos", debug_assertions)) {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen, POST /ui/input"
+          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET \
+          /themes/quick-css, POST /themes/quick-css, GET /ui/screen, POST /ui/input"
       } else {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET \
+          /themes/quick-css, POST /themes/quick-css"
       }
    }
 
