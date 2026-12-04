@@ -21,6 +21,7 @@ pub use css::{
 };
 pub use manifest::ThemeManifest;
 pub use spec::{
+   PanelStyle,
    ResolvedPalette,
    ThemeSpec,
 };

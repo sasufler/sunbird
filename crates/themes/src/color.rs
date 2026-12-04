@@ -210,6 +210,33 @@ impl Color {
          Self::DARK_INK
       }
    }
+
+   /// Preserves hue, saturation, and alpha while adjusting lightness toward
+   /// `min_ratio` WCAG contrast against `bg`.
+   #[must_use]
+   pub fn ensure_contrast_against(self, bg: Self, min_ratio: f32) -> Self {
+      if self.a == 0 || !min_ratio.is_finite() || self.contrast_ratio(bg) >= min_ratio {
+         return self;
+      }
+      let orig = self.to_hsla();
+      let brighten = bg.relative_luminance() < 0.5;
+      let mut lo = orig.l;
+      let mut hi = if brighten { 1.0_f32 } else { 0.0_f32 };
+      let extreme = Self::from_hsla(Hsla { l: hi, ..orig });
+      if extreme.contrast_ratio(bg) < min_ratio {
+         return extreme;
+      }
+      for _ in 0..12 {
+         let mid = f32::midpoint(lo, hi);
+         let cand = Self::from_hsla(Hsla { l: mid, ..orig });
+         if cand.contrast_ratio(bg) >= min_ratio {
+            hi = mid;
+         } else {
+            lo = mid;
+         }
+      }
+      Self::from_hsla(Hsla { l: hi, ..orig })
+   }
 }
 
 #[must_use]

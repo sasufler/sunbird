@@ -16,6 +16,8 @@ use phoenix_hook::image::Image;
 mod geometry;
 mod radius;
 
+pub use radius::last_scene_report;
+
 /// Installs the cross-platform `--radius-scale` Scene hook during `prepare()`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    radius::install(image, ix);

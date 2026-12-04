@@ -41,6 +41,7 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::mana_theme::ManaThemeLayout;
 use phoenix_themes::{
    Color,
+   PanelStyle,
    ResolvedPalette,
    ThemeConfig,
    ThemeMode,
@@ -99,6 +100,8 @@ static THEME_FONTS_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
 static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
+static PANEL_STYLE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANEL_STYLE: std::sync::RwLock<Option<PanelStyle>> = std::sync::RwLock::new(None);
 
 /// Lock-free cached `SunbirdPalette` RGBA words, refreshed once whenever
 /// `active_colors` changes so GPUI render passes never lock `STATE` or call
@@ -1266,6 +1269,24 @@ fn sync_radius_scale(scale: Option<f32>) -> u32 {
    bits
 }
 
+fn sync_panel_style(style: Option<PanelStyle>) -> bool {
+   let mut slot = PANEL_STYLE.write().unwrap_or_else(PoisonError::into_inner);
+   let changed = *slot != style;
+   *slot = style;
+   drop(slot);
+   PANEL_STYLE_ACTIVE.store(style.is_some(), Ordering::Release);
+   changed
+}
+
+/// Active GPUI structural card/panel styling, or `None` when disabled.
+#[must_use]
+pub fn panel_style() -> Option<PanelStyle> {
+   if !PANEL_STYLE_ACTIVE.load(Ordering::Relaxed) {
+      return None;
+   }
+   *PANEL_STYLE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn installed_font_family(requested: Option<&str>) -> Option<&str> {
    static SYSTEM_FONTS: LazyLock<Vec<String>> = LazyLock::new(crate::gpui_font::families);
    let wanted = requested?.trim();
@@ -1304,8 +1325,12 @@ fn sync_controls_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
       .base
       .as_ref()
       .map_or(state.active_mode, |base| base.base_mode);
-   let scale = cached.and_then(|c| c.for_mode(base_mode).radius_scale);
+   let (scale, panel) = cached.map_or((None, None), |c| {
+      let pal = c.for_mode(base_mode);
+      (pal.radius_scale, pal.panel_style)
+   });
    let _ = sync_radius_scale(scale);
+   let _ = sync_panel_style(panel);
    sync_theme_fonts(cached, base_mode);
 }
 
@@ -1597,11 +1622,12 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          return;
       };
       let base_mode = base.base_mode;
-      let (colors, mode, hits, radius) =
+      let (colors, mode, hits, radius, panel) =
          build_active_colors(hooks, base, state.active_spec.as_ref());
       sync_theme_fonts(state.active_spec.as_ref(), base_mode);
       let radius_bits = sync_radius_scale(radius);
-      let radius_changed = radius_bits != state.flushed_radius_bits;
+      let panel_changed = sync_panel_style(panel);
+      let radius_changed = radius_bits != state.flushed_radius_bits || panel_changed;
       // Avoid replacing an unmodified theme on a no-op clear or a theme whose
       // custom variables matched zero Mana tokens and did not change radius.
       if hits == 0 && !state.patched_installed && !radius_changed {
@@ -1738,6 +1764,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
          state.patched_installed = false;
          store_palette_cache(SunbirdPalette::default());
          sync_radius_scale(None);
+         let _ = sync_panel_style(None);
          state.base.take()
       };
       if let Some(mut old) = old_base {
@@ -1794,9 +1821,10 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let base_raw = base.raw.clone();
       let orig_grad = base.orig_gradient_tag;
       let orig_static = base.orig_static_colors_ptr;
-      let (colors, mode, hits, radius) =
+      let (colors, mode, hits, radius, panel) =
          build_active_colors(hooks, base, state.active_spec.as_ref());
       sync_radius_scale(radius);
+      let _ = sync_panel_style(panel);
       sync_theme_fonts(state.active_spec.as_ref(), base_mode);
       let patched = if hits > 0 {
          Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
@@ -1999,10 +2027,10 @@ fn build_active_colors(
    hooks: &Hooks,
    base: &BaseSnapshot,
    spec: Option<&CachedSpec>,
-) -> (AlignedBuf, ThemeMode, usize, Option<f32>) {
+) -> (AlignedBuf, ThemeMode, usize, Option<f32>, Option<PanelStyle>) {
    let mut table = base.colors.clone();
    let Some(spec) = spec else {
-      return (table, base.base_mode, 0, None);
+      return (table, base.base_mode, 0, None, None);
    };
    let resolved = spec.for_mode(base.base_mode);
    let mut hits = 0usize;
@@ -2013,7 +2041,13 @@ fn build_active_colors(
          hits += 1;
       }
    }
-   (table, resolved.mode, hits, resolved.radius_scale)
+   (
+      table,
+      resolved.mode,
+      hits,
+      resolved.radius_scale,
+      resolved.panel_style,
+   )
 }
 
 fn read_u64(buf: &[u8], at: usize) -> u64 {
@@ -2071,6 +2105,7 @@ mod tests {
       save_theme_source,
       set_css,
       set_quick_css,
+      sync_panel_style,
       sync_radius_scale,
       toggle_file,
    };
@@ -2087,6 +2122,7 @@ mod tests {
          state.ephemeral_active = false;
          drop(state);
          sync_radius_scale(None);
+         let _ = sync_panel_style(None);
          next_gen
       };
       publish_watch(gen_id, None);

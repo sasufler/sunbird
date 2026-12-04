@@ -261,3 +261,387 @@ pub(super) fn write4(buf: &mut [u8], at: usize, value: [f32; 4]) {
       buf[at + 4 * i..at + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
    }
 }
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct SceneReport {
+   pub win_w:           f32,
+   pub win_h:           f32,
+   pub dpi:             f32,
+   pub total_quads:     usize,
+   pub backdrops:       usize,
+   pub wrappers:        usize,
+   pub hidden_dividers: usize,
+   pub leaf_panes:      Vec<[f32; 4]>,
+}
+
+#[derive(Clone, Copy)]
+enum PanelRole {
+   Frame,
+   Leaf,
+}
+
+impl Rect {
+   fn area(self) -> f32 {
+      if self.is_empty() {
+         0.0
+      } else {
+         (self.right - self.left) * (self.bottom - self.top)
+      }
+   }
+
+   const fn inset_all(self, amount: f32) -> Self {
+      Self::corners(
+         self.left + amount,
+         self.top + amount,
+         self.right - amount,
+         self.bottom - amount,
+      )
+   }
+
+   fn near_matches(self, other: Self, tol: f32) -> bool {
+      (self.left - other.left).abs() <= tol
+         && (self.top - other.top).abs() <= tol
+         && (self.right - other.right).abs() <= tol
+         && (self.bottom - other.bottom).abs() <= tol
+   }
+}
+
+fn is_solid_quad(quad: &[u8]) -> Option<[f32; 4]> {
+   let tag = u32::from_le_bytes(quad[40..44].try_into().ok()?);
+   if tag != 0 {
+      return None;
+   }
+   let color = read4(quad, 48);
+   color[3].is_finite().then_some(color)
+}
+
+fn find_window_size(quads: &[u8], dpi: f32) -> (f32, f32) {
+   let mut best_area = 0.0_f32;
+   let mut win = (0.0_f32, 0.0_f32);
+   for quad in quads.as_chunks::<QUAD_SIZE>().0 {
+      let Some(rect) = Rect::read(quad, 8) else {
+         continue;
+      };
+      let [_, _, w, h] = rect.xywh();
+      if rect.left <= 6.0 * dpi && rect.top <= 6.0 * dpi && w >= 400.0 * dpi && h >= 300.0 * dpi {
+         let area = rect.area();
+         if area > best_area {
+            best_area = area;
+            win = (w, h);
+         }
+      }
+   }
+   win
+}
+
+struct StructuralQuad {
+   idx:    usize,
+   bounds: Rect,
+   bg:     [f32; 4],
+   role:   PanelRole,
+}
+
+fn collect_rounded_rects(items: &[u8], dpi: f32) -> (Vec<Rect>, Option<Rect>) {
+   let mut rounded = Vec::new();
+   let mut bottom_card: Option<Rect> = None;
+   for quad in items.as_chunks::<QUAD_SIZE>().0 {
+      let radii = read4(quad, 128);
+      if !radii.iter().any(|&r| r > 1.5 * dpi) {
+         continue;
+      }
+      let Some(bounds) = Rect::read(quad, 8) else {
+         continue;
+      };
+      let [x, y, w, h] = bounds.xywh();
+      if w >= 40.0 * dpi && h >= 28.0 * dpi {
+         rounded.push(bounds);
+         if x <= 32.0 * dpi
+            && w >= 200.0 * dpi
+            && w <= 450.0 * dpi
+            && h >= 40.0 * dpi
+            && h <= 88.0 * dpi
+            && y > 300.0 * dpi
+         {
+            bottom_card = Some(bounds);
+         }
+      }
+   }
+   (rounded, bottom_card)
+}
+
+fn collect_structural_quads(
+   items: &[u8],
+   rounded: &[Rect],
+   dpi: f32,
+) -> Vec<(usize, Rect, [f32; 4])> {
+   let min_w = 48.0 * dpi;
+   let min_h = 36.0 * dpi;
+   let mut candidates = Vec::new();
+   for (idx, quad) in items.as_chunks::<QUAD_SIZE>().0.iter().enumerate() {
+      let Some(bg) = is_solid_quad(quad) else {
+         continue;
+      };
+      if bg[3] < 0.90 {
+         continue;
+      }
+      let Some(bounds) = Rect::read(quad, 8) else {
+         continue;
+      };
+      let [_, _, w, h] = bounds.xywh();
+      if w < min_w || h < min_h {
+         continue;
+      }
+      let radii = read4(quad, 128);
+      if radii.iter().filter(|&&r| r <= 1.5 * dpi).count() < 2 {
+         continue;
+      }
+      // GPUI splits rounded boxes into an unrounded center fill followed by
+      // rounded edge strips with matching bounds; never treat those fills as panels.
+      if rounded.iter().any(|other| other.matches(bounds)) {
+         continue;
+      }
+      candidates.push((idx, bounds, bg));
+   }
+   candidates
+}
+
+fn is_header_host(rect: Rect, candidates: &[(usize, Rect, [f32; 4])], dpi: f32) -> Option<Rect> {
+   let child = candidates.iter().find(|&&(_, other, _)| {
+      other.left >= 2.0f32.mul_add(-dpi, rect.left)
+         && other.right <= 2.0f32.mul_add(dpi, rect.right)
+         && other.right - other.left >= (rect.right - rect.left) * 0.95
+         && other.top > 24.0f32.mul_add(dpi, rect.top)
+         && other.top <= 72.0f32.mul_add(dpi, rect.top)
+         && (other.bottom - rect.bottom).abs() <= 4.0 * dpi
+   })?;
+   Some(Rect::corners(rect.left, rect.top, rect.right, child.1.top))
+}
+
+fn trim_sibling_splits(out: &mut [StructuralQuad], bottom_card: Option<Rect>, win_h: f32, dpi: f32) {
+   let leaf_rects: Vec<Rect> = out
+      .iter()
+      .filter_map(|e| matches!(e.role, PanelRole::Leaf).then_some(e.bounds))
+      .collect();
+   for entry in out.iter_mut() {
+      if !matches!(entry.role, PanelRole::Leaf) {
+         continue;
+      }
+      let rect = entry.bounds;
+      for &other in &leaf_rects {
+         if other.left > 150.0f32.mul_add(dpi, rect.left)
+            && (other.right - rect.right).abs() <= 8.0 * dpi
+            && (other.top - rect.top).abs() <= 8.0 * dpi
+            && (other.bottom - rect.bottom).abs() <= 8.0 * dpi
+         {
+            entry.bounds = Rect::corners(rect.left, rect.top, other.left, rect.bottom);
+         }
+      }
+      if let Some(card) = bottom_card
+         && entry.bounds.left <= card.right
+         && entry.bounds.right >= card.left
+         && (entry.bounds.bottom - win_h).abs() <= 8.0 * dpi
+         && card.top > 80.0f32.mul_add(dpi, entry.bounds.top)
+      {
+         entry.bounds.bottom = 2.0f32.mul_add(-dpi, card.top);
+      }
+   }
+}
+
+fn classify_structural_quads(
+   candidates: &[(usize, Rect, [f32; 4])],
+   win_w: f32,
+   win_h: f32,
+   dpi: f32,
+) -> (Vec<StructuralQuad>, usize, usize) {
+   let mut out = Vec::with_capacity(candidates.len());
+   let mut backdrops = 0usize;
+   let mut wrappers = 0usize;
+   for (i, &(idx, mut rect, bg)) in candidates.iter().enumerate() {
+      let [_, top, w, h] = rect.xywh();
+      let has_dup_above = candidates[i + 1..]
+         .iter()
+         .any(|&(_, other, _)| other.near_matches(rect, 2.0 * dpi));
+      let role = if w >= 8.0f32.mul_add(-dpi, win_w) && h >= 8.0f32.mul_add(-dpi, win_h) {
+         backdrops += 1;
+         PanelRole::Frame
+      } else if top <= 4.0 * dpi && h <= 48.0 * dpi && w >= win_w * 0.45 {
+         PanelRole::Frame
+      } else if has_dup_above {
+         wrappers += 1;
+         PanelRole::Frame
+      } else if let Some(header_rect) = is_header_host(rect, &candidates[i + 1..], dpi) {
+         rect = header_rect;
+         PanelRole::Leaf
+      } else if is_wrapper_rect(idx, rect, candidates) {
+         wrappers += 1;
+         PanelRole::Frame
+      } else {
+         PanelRole::Leaf
+      };
+      out.push(StructuralQuad {
+         idx,
+         bounds: rect,
+         bg,
+         role,
+      });
+   }
+   (out, backdrops, wrappers)
+}
+
+fn is_wrapper_rect(idx: usize, rect: Rect, candidates: &[(usize, Rect, [f32; 4])]) -> bool {
+   let parent_area = rect.area();
+   let mut child_sum = 0.0_f32;
+   let mut child_count = 0usize;
+   for &(other_idx, other, _) in candidates {
+      if other_idx == idx {
+         continue;
+      }
+      let oa = other.area();
+      if oa >= 0.92 * parent_area {
+         continue;
+      }
+      let inter = rect.intersect(other).area();
+      if inter >= 0.70 * oa {
+         child_sum += inter;
+         child_count += 1;
+      }
+   }
+   child_count >= 2 && child_sum >= 0.65 * parent_area
+}
+
+#[expect(
+   clippy::too_many_arguments,
+   reason = "passes precomputed HSLA colors and geometry save callback cleanly"
+)]
+fn style_leaf_quad(
+   quad: &mut [u8],
+   base: usize,
+   bounds: Rect,
+   orig_bg: [f32; 4],
+   style: phoenix_themes::PanelStyle,
+   panel_hsla: [f32; 4],
+   border_hsla: [f32; 4],
+   dpi: f32,
+   save: &mut impl FnMut(usize, [f32; 4]),
+) -> Option<[f32; 4]> {
+   let inset = (style.gap * 0.5).clamp(2.5, 5.0) * dpi;
+   let [_, _, w, h] = bounds.xywh();
+   let eff_inset = inset
+      .min(24.0f32.mul_add(-dpi, w).max(0.0) * 0.5)
+      .min(24.0f32.mul_add(-dpi, h).max(0.0) * 0.5);
+   if eff_inset < 1.0 {
+      return None;
+   }
+   let orig_bounds = read4(quad, 8);
+   let new_bounds = bounds.inset_all(eff_inset);
+   let [nx, ny, nw, nh] = new_bounds.xywh();
+   save(base + 8, orig_bounds);
+   write4(quad, 8, [nx, ny, nw, nh]);
+   save(base + 48, orig_bg);
+   write4(quad, 48, panel_hsla);
+   if let Some(orig_mask) = Rect::read(quad, 24) {
+      let clipped = orig_mask.intersect(new_bounds);
+      save(base + 24, orig_mask.xywh());
+      write4(
+         quad,
+         24,
+         if clipped.is_empty() { [0.0; 4] } else { clipped.xywh() },
+      );
+   }
+   let r = (style.radius * dpi).min(0.45 * nw.min(nh));
+   save(base + 128, read4(quad, 128));
+   write4(quad, 128, [r, r, r, r]);
+   if style.border_width > 0.0 {
+      let bw = style.border_width * dpi;
+      save(base + 112, read4(quad, 112));
+      save(base + 144, read4(quad, 144));
+      write4(quad, 112, border_hsla);
+      write4(quad, 144, [bw, bw, bw, bw]);
+   }
+   Some([nx, ny, nw, nh])
+}
+
+fn hide_seam_dividers(
+   items: &mut [u8],
+   win_w: f32,
+   win_h: f32,
+   dpi: f32,
+   save: &mut impl FnMut(usize, [f32; 4]),
+) -> usize {
+   let mut hidden = 0usize;
+   for (idx, quad) in items.as_chunks_mut::<QUAD_SIZE>().0.iter_mut().enumerate() {
+      let Some(bounds) = Rect::read(quad, 8) else {
+         continue;
+      };
+      let [_, y, w, h] = bounds.xywh();
+      let is_vert_seam = w <= 2.5 * dpi && h >= 0.30 * win_h;
+      let is_horiz_seam = h <= 2.5 * dpi && w >= 0.25 * win_w && y > 36.0 * dpi;
+      if is_vert_seam || is_horiz_seam {
+         let orig_mask = read4(quad, 24);
+         if orig_mask[2] > 0.0 && orig_mask[3] > 0.0 {
+            save(idx * QUAD_SIZE + 24, orig_mask);
+            write4(quad, 24, [0.0; 4]);
+            hidden += 1;
+         }
+      }
+   }
+   hidden
+}
+
+pub(super) fn style_panel_quads(
+   items: &mut [u8],
+   style: phoenix_themes::PanelStyle,
+   dpi: f32,
+   mut save: impl FnMut(usize, [f32; 4]),
+) -> Option<SceneReport> {
+   let total_quads = items.len() / QUAD_SIZE;
+   let (win_w, win_h) = find_window_size(items, dpi);
+   if win_w <= 0.0 || win_h <= 0.0 {
+      return None;
+   }
+   let (rounded, bottom_card) = collect_rounded_rects(items, dpi);
+   let candidates = collect_structural_quads(items, &rounded, dpi);
+   let (mut classified, backdrops, wrappers) =
+      classify_structural_quads(&candidates, win_w, win_h, dpi);
+   trim_sibling_splits(&mut classified, bottom_card, win_h, dpi);
+   let frame_hsla = crate::mana_theme::color_to_hsla(style.frame_color, None);
+   let panel_hsla = crate::mana_theme::color_to_hsla(style.panel_color, None);
+   let border_hsla = crate::mana_theme::color_to_hsla(style.border_color, None);
+   let mut leaf_panes = Vec::new();
+   for entry in classified {
+      let base = entry.idx * QUAD_SIZE;
+      let quad = &mut items[base..base + QUAD_SIZE];
+      match entry.role {
+         PanelRole::Frame => {
+            save(base + 48, entry.bg);
+            write4(quad, 48, frame_hsla);
+         },
+         PanelRole::Leaf => {
+            if let Some(rect) = style_leaf_quad(
+               quad,
+               base,
+               entry.bounds,
+               entry.bg,
+               style,
+               panel_hsla,
+               border_hsla,
+               dpi,
+               &mut save,
+            ) {
+               leaf_panes.push(rect);
+            }
+         },
+      }
+   }
+   let hidden_dividers = hide_seam_dividers(items, win_w, win_h, dpi, &mut save);
+   Some(SceneReport {
+      win_w,
+      win_h,
+      dpi,
+      total_quads,
+      backdrops,
+      wrappers,
+      hidden_dividers,
+      leaf_panes,
+   })
+}

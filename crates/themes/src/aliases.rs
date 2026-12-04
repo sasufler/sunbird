@@ -22,6 +22,12 @@ pub(crate) fn is_control_var(name: &str) -> bool {
          | "--font-headline"
          | "--font"
          | "--code-font"
+         | "--gap"
+         | "--border-thickness"
+         | "--radius-lg"
+         | "--sunbird-panel-gap"
+         | "--sunbird-panel-radius"
+         | "--sunbird-panel-border"
    )
 }
 
@@ -447,6 +453,68 @@ fn expand_status(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, 
    }
 }
 
+fn enforce_text_contrast(tokens: &mut BTreeMap<String, Color>) {
+   const GROUPS: &[(&[&str], f32)] = &[
+      (
+         &[
+            "text-default",
+            "text-normal",
+            "text-strong",
+            "header-primary",
+            "interactive-text-active",
+            "interactive-active",
+            "input-text-default",
+         ],
+         5.5,
+      ),
+      (
+         &[
+            "interactive-text-default",
+            "interactive-normal",
+            "interactive-text-hover",
+            "interactive-hover",
+            "channels-default",
+            "channel-icon",
+            "text-subtle",
+            "icon-default",
+            "icon-strong",
+            "interactive-icon-default",
+            "interactive-icon-hover",
+            "interactive-icon-active",
+            "icon-subtle",
+            "input-icon-default",
+         ],
+         4.0,
+      ),
+      (
+         &[
+            "text-muted",
+            "header-secondary",
+            "interactive-muted",
+            "interactive-text-muted",
+            "input-placeholder-text-default",
+            "channel-text-area-placeholder",
+            "chat-text-muted",
+            "icon-muted",
+         ],
+         2.8,
+      ),
+   ];
+   let Some(&bg) = tokens
+      .get("background-base-low")
+      .or_else(|| tokens.get("background-base-lower"))
+   else {
+      return;
+   };
+   for &(keys, min_ratio) in GROUPS {
+      for &key in keys {
+         if let Some(color) = tokens.get_mut(key) {
+            *color = color.ensure_contrast_against(bg, min_ratio);
+         }
+      }
+   }
+}
+
 /// Expands high-level aliases first, then applies every explicit `--<token>`
 /// color override on top so direct Mana tokens always take precedence.
 #[must_use]
@@ -472,5 +540,6 @@ pub fn build_token_map(
       }
    }
 
+   enforce_text_contrast(&mut tokens);
    tokens
 }

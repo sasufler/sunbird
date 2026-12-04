@@ -1,17 +1,32 @@
-use std::sync::OnceLock;
+use std::sync::{
+   Mutex,
+   OnceLock,
+   PoisonError,
+};
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::mana_theme::SceneDraw;
 
+pub use crate::gpui_theme::geometry::SceneReport;
 use crate::gpui_theme::geometry::{
    QUAD_SIZE,
    read4,
    repair_quad_partitions,
    scaled_radii,
+   style_panel_quads,
    write4,
 };
 
 static SCENE: OnceLock<SceneDraw> = OnceLock::new();
+static LAST_SCENE: Mutex<Option<SceneReport>> = Mutex::new(None);
+
+#[must_use]
+pub fn last_scene_report() -> Option<SceneReport> {
+   LAST_SCENE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+}
 
 /// GPUI's `#[repr(C)]` shader structs, verified by `scene_draw`. Each
 /// `(radii, bounds)` pair names a `[f32; 4]` corner radii field and the
@@ -41,7 +56,7 @@ struct GeometryGuard {
 
 impl Drop for GeometryGuard {
    fn drop(&mut self) {
-      for &(at, orig) in &self.saved {
+      for &(at, orig) in self.saved.iter().rev() {
          // SAFETY: `at` was validated as a live geometry field inside one of
          // the scene's primitive lists for the duration of `draw`.
          unsafe {
@@ -118,16 +133,71 @@ unsafe fn scale_list(
    Some(())
 }
 
-/// Scales corner radii in `scene`'s quads and shadows when
-/// `--radius-scale` is active and not `1.0`, returning a [`GeometryGuard`]
-/// that restores the original values on drop.
+/// Returns the active list slice `(cap, ptr, len)` and `scale`, plus panel styling.
+unsafe fn quad_slice<'a>(
+   scene: usize,
+   at: usize,
+   layout: &Layout,
+) -> Option<&'a mut [u8]> {
+   // SAFETY: forwarded from the caller.
+   let (cap, ptr, len) = unsafe { vec_at(scene, at)? };
+   if ptr == 0
+      || len > cap
+      || len > MAX_PRIMITIVES
+      || !ptr.is_multiple_of(std::mem::align_of::<f32>())
+   {
+      return None;
+   }
+   let byte_len = len.checked_mul(layout.size)?;
+   // SAFETY: `ptr` holds `len` live primitives of `layout.size` bytes.
+   Some(unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, byte_len) })
+}
+
+#[cfg(windows)]
+fn system_dpi_scale() -> f32 {
+   static DPI: OnceLock<f32> = OnceLock::new();
+   *DPI.get_or_init(|| {
+      #[link(name = "user32")]
+      unsafe extern "system" {
+         fn GetDpiForSystem() -> u32;
+      }
+      // SAFETY: `GetDpiForSystem` takes no arguments and returns process DPI.
+      let dpi = unsafe { GetDpiForSystem() };
+      #[expect(clippy::cast_precision_loss, reason = "process DPI <= 960")]
+      if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 }
+   })
+}
+
+#[cfg(not(windows))]
+const fn system_dpi_scale() -> f32 {
+   1.0
+}
+
+unsafe fn apply_panels(
+   scene: usize,
+   quads_at: usize,
+   style: phoenix_themes::PanelStyle,
+   saved: &mut Vec<(*mut u8, [f32; 4])>,
+) -> Option<SceneReport> {
+   // SAFETY: forwarded from the caller.
+   let items = unsafe { quad_slice(scene, quads_at, &QUAD)? };
+   let base = items.as_mut_ptr();
+   style_panel_quads(items, style, system_dpi_scale(), |offset, original| {
+      saved.push((base.wrapping_add(offset), original));
+   })
+}
+
+/// Scales corner radii and applies structural card/panel styling when active,
+/// returning a [`GeometryGuard`] that restores all original values on drop.
 ///
 /// # Safety
 ///
 /// `scene` must be a live `&gpui::Scene` pointer not accessed concurrently.
 unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
-   let scale = crate::mana_theme::radius_scale()?;
-   if !scale.is_finite() || (scale - 1.0).abs() <= 0.001 {
+   let scale = crate::mana_theme::radius_scale();
+   let panel = crate::mana_theme::panel_style();
+   let scale_active = scale.is_some_and(|s| s.is_finite() && (s - 1.0).abs() > 0.001);
+   if !scale_active && panel.is_none() {
       return None;
    }
    let found = SCENE.get()?;
@@ -137,12 +207,19 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
    let mut guard = GeometryGuard { saved: Vec::new() };
    // A panic must not unwind into the renderer.
    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      // SAFETY: `scene` is live for the duration of `draw`, and both
-      // offsets were decoded from the renderer binary.
+      // SAFETY: `scene` is live for the duration of `draw`, and offsets were
+      // decoded from the renderer binary.
       unsafe {
-         scale_list(scene, found.quads, &QUAD, scale, &mut guard.saved);
-         if let Some(shadows) = found.shadows {
-            scale_list(scene, shadows, &SHADOW, scale, &mut guard.saved);
+         if scale_active && let Some(s) = scale {
+            scale_list(scene, found.quads, &QUAD, s, &mut guard.saved);
+            if let Some(shadows) = found.shadows {
+               scale_list(scene, shadows, &SHADOW, s, &mut guard.saved);
+            }
+         }
+         if let Some(style) = panel
+            && let Some(report) = apply_panels(scene, found.quads, style, &mut guard.saved)
+         {
+            *LAST_SCENE.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
          }
       }
    }))
@@ -351,5 +428,67 @@ mod tests {
             "missing fill inside the themed corner"
          );
       });
+   }
+
+   #[test]
+   fn panel_styling_rounds_leaf_panes_and_restores_every_byte() {
+      let mut quads = vec![
+         piece_bounds([0.0, 0.0, 1280.0, 720.0], 0.0),
+         piece_bounds([0.0, 32.0, 81.0, 688.0], 0.0),
+         piece_bounds([81.0, 32.0, 240.0, 688.0], 0.0),
+         piece_bounds([321.0, 32.0, 959.0, 688.0], 0.0),
+         piece_bounds([321.0, 80.0, 959.0, 640.0], 0.0),
+         piece_bounds([980.0, 80.0, 300.0, 640.0], 0.0),
+         piece_bounds([320.0, 80.0, 1.0, 640.0], 0.0),
+         // Rounded box split into center fill + edge strip: both must be skipped.
+         piece_bounds([400.0, 200.0, 200.0, 44.0], 0.0),
+         piece_bounds([400.0, 200.0, 200.0, 44.0], 10.0),
+      ];
+      let original = quads.clone();
+      let style = phoenix_themes::PanelStyle {
+         gap:          12.0,
+         radius:       12.0,
+         border_width: 1.0,
+         frame_color:  phoenix_themes::Color::rgb(0x1c, 0x1f, 0x26),
+         panel_color:  phoenix_themes::Color::rgb(0x16, 0x18, 0x1d),
+         border_color: phoenix_themes::Color::rgba(0x53, 0x60, 0x7a, 120),
+      };
+      let mut guard = GeometryGuard { saved: Vec::new() };
+      let report = {
+         // SAFETY: `quads` holds aligned 160-byte `Quad` buffers live until `guard` drops.
+         let bytes = unsafe {
+            std::slice::from_raw_parts_mut(quads.as_mut_ptr().cast::<u8>(), quads.len() * 160)
+         };
+         let base = bytes.as_mut_ptr();
+         crate::gpui_theme::geometry::style_panel_quads(bytes, style, 1.0, |off, orig| {
+            guard.saved.push((base.wrapping_add(off), orig));
+         })
+         .expect("report")
+      };
+      // Expect 5 leaf panes: rail, sidebar, trimmed header strip, trimmed center, right pane.
+      assert_eq!(report.leaf_panes.len(), 5);
+      assert_eq!(report.backdrops, 1);
+      assert_eq!(report.hidden_dividers, 1);
+      // Top header host trimmed to `[321, 32, 959, 48]`, then inset by 5px.
+      assert_eq!(read4(&quads[3].0, 8), [326.0, 37.0, 949.0, 38.0]);
+      // Main center trimmed to stop at `x = 980`, then inset by 5px.
+      assert_eq!(read4(&quads[4].0, 8), [326.0, 85.0, 649.0, 630.0]);
+      assert_eq!(read4(&quads[4].0, 128), [12.0, 12.0, 12.0, 12.0]);
+      assert_eq!(read4(&quads[4].0, 144), [1.0, 1.0, 1.0, 1.0]);
+      // Rounded button (indices 7 & 8) untouched.
+      assert_eq!(read4(&quads[7].0, 8), [400.0, 200.0, 200.0, 44.0]);
+      assert_eq!(read4(&quads[8].0, 8), [400.0, 200.0, 200.0, 44.0]);
+      drop(guard);
+      assert_eq!(quads, original);
+   }
+
+   fn piece_bounds(bounds: [f32; 4], radius: f32) -> Quad {
+      let mut quad = Quad([0; 160]);
+      quad.0[..4].copy_from_slice(&6_u32.to_le_bytes());
+      write4(&mut quad.0, 8, bounds);
+      write4(&mut quad.0, 24, bounds);
+      write4(&mut quad.0, 48, [0.0, 0.0, 0.15, 1.0]);
+      write4(&mut quad.0, 128, [radius; 4]);
+      quad
    }
 }

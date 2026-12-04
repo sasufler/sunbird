@@ -1229,6 +1229,9 @@ impl Platform for Desktop {
          ("POST", "/themes/toggle") => Some(theme_toggle_route(&request.body)),
          ("POST", "/themes/install") => Some(theme_install_route(&request.body)),
          ("GET", "/themes/tokens") => Some(theme_tokens_route(&request.query)),
+         ("GET", "/themes/scene") => {
+            Some(remote::ok_json(&gpui_theme::last_scene_report()))
+         },
          ("POST", "/themes/reload") => Some(theme_reload_route()),
          ("GET", "/themes/quick-css") => Some(theme_quick_css_get_route()),
          ("POST", "/themes/quick-css") => Some(theme_quick_css_post_route(&request.body)),
@@ -1243,12 +1246,12 @@ impl Platform for Desktop {
    fn routes(&self) -> &'static str {
       if cfg!(all(target_os = "macos", debug_assertions)) {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET \
-          /themes/quick-css, POST /themes/quick-css, GET /ui/screen, POST /ui/input"
+          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET /themes/scene, \
+          GET /themes/quick-css, POST /themes/quick-css, GET /ui/screen, POST /ui/input"
       } else {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET \
-          /themes/quick-css, POST /themes/quick-css"
+          /themes, POST /themes/{toggle,install,reload}, GET /themes/tokens, GET /themes/scene, \
+          GET /themes/quick-css, POST /themes/quick-css"
       }
    }
 

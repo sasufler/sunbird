@@ -892,10 +892,15 @@ mod tests {
       let midnight = r"
          @property --colors { syntax: 'off | on'; inherits: false; initial-value: on; }
          :root {
+            --gap: 12px;
+            --border-thickness: 1px;
             --bg-1: hsla(220, 15%, 20%, 1);
             --bg-2: hsla(220, 15%, 16%, 1);
             --bg-3: hsla(220, 15%, 13%, 1);
             --bg-4: hsla(220, 15%, 10%, 1);
+            --text-3: hsl(220, 20%, 60%);
+            --text-4: hsl(220, 15%, 40%);
+            --text-5: hsl(220, 15%, 25%);
             --accent-2: #66c2d9;
             --mention: linear-gradient(to right, color-mix(in hsl, var(--accent-2), transparent 90%) 40%, transparent);
             --colors: on;
@@ -909,6 +914,9 @@ mod tests {
                --background-base-lowest: var(--bg-4);
                --background-surface-high: var(--bg-3);
                --background-brand: var(--accent-2);
+               --text-default: var(--text-3);
+               --text-muted: var(--text-5);
+               --channels-default: var(--text-4);
                --mention-background: color-mix(in hsl, var(--accent-2), transparent 90%);
                --message-mentioned-background-default: var(--mention);
                --input-border-active: var(--accent-2);
@@ -944,6 +952,13 @@ mod tests {
          pal.tokens.get("message-mentioned-background-default"),
          Some(&Color::rgba(0x66, 0xc2, 0xd9, 26))
       );
+      assert!(pal.tokens["text-default"].contrast_ratio(bg4) >= 5.4);
+      assert!(pal.tokens["channels-default"].contrast_ratio(bg4) >= 3.9);
+      assert!(pal.tokens["text-muted"].contrast_ratio(bg4) >= 2.7);
+      let panel = pal.panel_style.expect("panel style");
+      assert!((panel.gap - 12.0).abs() < 0.01);
+      assert!((panel.border_width - 1.0).abs() < 0.01);
+      assert_eq!(panel.panel_color, bg4);
       assert!(!pal.tokens.contains_key("chat-background"));
       assert!(!pal.tokens.contains_key("embed-background"));
       assert!(!pal.tokens.contains_key("switch-background-active"));

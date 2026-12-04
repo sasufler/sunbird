@@ -40,12 +40,25 @@ pub struct ThemeSpec {
    pub font_code:    Option<String>,
 }
 
+/// Structural GPUI panel card styling derived from `--gap`, `--radius-lg`,
+/// and `--border-thickness`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelStyle {
+   pub gap:          f32,
+   pub radius:       f32,
+   pub border_width: f32,
+   pub frame_color:  Color,
+   pub panel_color:  Color,
+   pub border_color: Color,
+}
+
 /// Fully resolved token table and controls for a concrete [`ThemeMode`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedPalette {
    pub mode:         ThemeMode,
    pub tokens:       BTreeMap<String, Color>,
    pub radius_scale: Option<f32>,
+   pub panel_style:  Option<PanelStyle>,
    pub font_primary: Option<String>,
    pub font_code:    Option<String>,
 }
@@ -56,9 +69,77 @@ impl ResolvedPalette {
    pub fn is_active(&self) -> bool {
       !self.tokens.is_empty()
          || self.radius_scale.is_some()
+         || self.panel_style.is_some()
          || self.font_primary.is_some()
          || self.font_code.is_some()
    }
+}
+
+fn extract_panel_style(
+   vars: &BTreeMap<String, String>,
+   tokens: &BTreeMap<String, Color>,
+   mode: ThemeMode,
+) -> Option<PanelStyle> {
+   let raw_gap = vars
+      .get("--sunbird-panel-gap")
+      .or_else(|| vars.get("--gap"))
+      .map(String::as_str);
+   let gap = parse_float(raw_gap, 1.0..=32.0)?.clamp(4.0, 16.0);
+   let radius = parse_float(
+      vars
+         .get("--sunbird-panel-radius")
+         .or_else(|| vars.get("--radius-lg"))
+         .map(String::as_str),
+      1.0..=32.0,
+   )
+   .unwrap_or(12.0)
+   .clamp(4.0, 20.0);
+   let border_width = parse_float(
+      vars
+         .get("--sunbird-panel-border")
+         .or_else(|| vars.get("--border-thickness"))
+         .map(String::as_str),
+      0.0..=4.0,
+   )
+   .unwrap_or(1.0)
+   .clamp(0.0, 3.0);
+   let panel_color = tokens
+      .get("background-base-lower")
+      .or_else(|| tokens.get("background-base-low"))
+      .copied()
+      .unwrap_or_else(|| Color::rgb(0x16, 0x18, 0x1d));
+   let step = match mode {
+      ThemeMode::Dark => 0.035_f32,
+      ThemeMode::Light => -0.035_f32,
+   };
+   let mut frame_color = tokens
+      .get("app-frame-background")
+      .or_else(|| tokens.get("background-surface-high"))
+      .copied()
+      .unwrap_or_else(|| panel_color.shift_lightness(step));
+   if frame_color == panel_color {
+      frame_color = panel_color.shift_lightness(step);
+   }
+   let border_step = match mode {
+      ThemeMode::Dark => 0.10_f32,
+      ThemeMode::Light => -0.10_f32,
+   };
+   let mut border_color = tokens
+      .get("border-subtle")
+      .or_else(|| tokens.get("border-normal"))
+      .copied()
+      .unwrap_or_else(|| panel_color.shift_lightness(border_step));
+   if border_color.a < 110 {
+      border_color = border_color.with_alpha(110);
+   }
+   Some(PanelStyle {
+      gap,
+      radius,
+      border_width,
+      frame_color,
+      panel_color,
+      border_color,
+   })
 }
 
 fn parse_float(raw: Option<&str>, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
@@ -326,10 +407,13 @@ impl ThemeSpec {
       )
       .or_else(|| self.font_code.clone());
       let tokens = build_token_map(&resolved_vars, mode);
+      let panel_style = extract_panel_style(&resolved_vars, &tokens, mode);
+      let radius_scale = radius_scale.or_else(|| panel_style.map(|_| 1.25));
       ResolvedPalette {
          mode,
          tokens,
          radius_scale,
+         panel_style,
          font_primary,
          font_code,
       }
