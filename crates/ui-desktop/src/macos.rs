@@ -190,18 +190,13 @@ impl DesktopHost for Host {
    }
 
    fn pick_js_path() -> Option<PathBuf> {
-      // SAFETY: only reads the calling thread's identity.
-      if unsafe { pthread_main_np() } != 0 {
-         // SAFETY: on the main thread inside its run loop's autorelease pool.
-         return unsafe { pick_js_open_panel() };
-      }
-      let (tx, rx) = mpsc::channel();
-      on_main(move || {
-         // SAFETY: on the main thread inside its autorelease pool.
-         let picked = unsafe { pick_js_open_panel() };
-         let _ = tx.send(picked);
-      });
-      rx.recv().ok().flatten()
+      pick_open_panel("Install Sunbird Plugin (.js)", &["js"])
+   }
+
+   fn pick_theme_path() -> Option<PathBuf> {
+      pick_open_panel("Install Sunbird Theme (.theme.css / .theme.json)", &[
+         "css", "json",
+      ])
    }
 
    fn notify(title: &str, body: &str) {
@@ -307,10 +302,27 @@ unsafe fn write_pasteboard(text: &str) -> bool {
    }
 }
 
+fn pick_open_panel(title: &'static str, exts: &'static [&'static str]) -> Option<PathBuf> {
+   // SAFETY: only reads the calling thread's identity.
+   if unsafe { pthread_main_np() } != 0 {
+      // SAFETY: on the main thread inside its run loop's autorelease pool.
+      return unsafe { run_open_panel(title, exts) };
+   }
+   let (tx, rx) = mpsc::channel();
+   on_main(move || {
+      // SAFETY: on the main thread inside its autorelease pool.
+      let picked = unsafe { run_open_panel(title, exts) };
+      let _ = tx.send(picked);
+   });
+   rx.recv().ok().flatten()
+}
+
+/// Runs `NSOpenPanel` filtered to `exts` and returns the picked path.
+///
 /// # Safety
 ///
 /// Must run on the main thread inside an autorelease pool.
-unsafe fn pick_js_open_panel() -> Option<PathBuf> {
+unsafe fn run_open_panel(title: &str, exts: &[&str]) -> Option<PathBuf> {
    const MODAL_OK: isize = 1;
    // SAFETY: on the main thread; every AppKit object is checked for nil.
    unsafe {
@@ -322,16 +334,15 @@ unsafe fn pick_js_open_panel() -> Option<PathBuf> {
       if panel.is_null() {
          return None;
       }
-      send_id(
-         panel,
-         sel(c"setTitle:"),
-         ns_string("Install Sunbird Plugin (.js)"),
-      );
+      send_id(panel, sel(c"setTitle:"), ns_string(title));
       send_bool(panel, sel(c"setCanChooseFiles:"), true);
       send_bool(panel, sel(c"setCanChooseDirectories:"), false);
       send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
-      let types = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), ns_string("js"));
+      let types = send(class(c"NSMutableArray"), sel(c"array"));
       if !types.is_null() {
+         for ext in exts {
+            send_id(types, sel(c"addObject:"), ns_string(ext));
+         }
          send_id(panel, sel(c"setAllowedFileTypes:"), types);
       }
       let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
